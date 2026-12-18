@@ -1,0 +1,12 @@
+{
+  "name": "allat-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "check": "node --check server.js && node --check catalog.js && node --check public/app.js"
+  }
+}
