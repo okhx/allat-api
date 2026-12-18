@@ -1,10 +1,11 @@
 # Allat AI Gateway
 
-Allat is an invitation-only website and API gateway for OpenAI-compatible upstream providers. It runs on Node.js 24 or newer and stores its data in SQLite. There are no packages to install.
+Allat is an invitation-only website and API gateway for OpenAI-compatible upstream providers. It runs on Node.js 24 or newer. Local development defaults to SQLite. Set `DATABASE_URL` to use Neon Postgres.
 
 ## Run locally
 
 ```sh
+npm ci
 npm start
 ```
 
@@ -34,76 +35,38 @@ Set `PUBLIC_URL` to your HTTPS origin, for example `https://api.example.com`. Ro
 
 Keep a persistent `DATA_DIR` for the SQLite database and its provider encryption key. It defaults to `data/` alongside the code. Back up both together. Use environment variables in your process manager to configure the server. Keep the first-admin setup code private until it has been used.
 
-## Host the website on Vercel
+## Deploy on Vercel with Neon
 
-This walkthrough serves the website from Vercel and runs the Node.js gateway on Railway. Members use one public domain for the dashboard and `/v1` API. SQLite stays on the gateway's persistent volume, so this setup needs a Vercel project, a Railway service and volume, and an upstream provider account with an API key. You can start with a `vercel.app` domain. [Vercel external rewrites](https://vercel.com/docs/routing/rewrites)
+Vercel serves the website and runs the gateway, including the dashboard API under `/api` and inference under `/v1`. Neon stores accounts, sessions, invitations, API keys, providers, and model metadata. [Express on Vercel](https://vercel.com/docs/frameworks/backend/express)
 
-### 1. Deploy the gateway and attach storage
+### 1. Create the database
 
-1. Push the project to a Git repository. The local `data/` directory is ignored by Git.
-2. Create a Railway service from that repository. Use Node.js 24 or newer and set the start command to `npm start`.
-3. Attach a volume mounted at `/app/data`. Keep the SQLite database and `provider-encryption.key` together when backing up or restoring data. [Railway volumes](https://docs.railway.com/volumes)
-4. Under **Networking → Public Networking**, select **Generate Domain**. Save the resulting HTTPS URL for the rewrite configuration. [Railway domains](https://docs.railway.com/networking/domains/working-with-domains)
+1. Open **SQL Editor** in Neon and select the branch and database you want Allat to use.
+2. Paste and run the entire [schema.sql](schema.sql). Use a fresh database for Allat. The schema can be run again safely on that database. Existing local SQLite records are separate from this database.
+3. In Neon, click **Connect**, enable **Connection pooling**, and copy the connection string for the same branch and database. [Neon connection pooling](https://neon.com/docs/connect/connection-pooling)
 
-Set these variables on the **Railway service**.
+### 2. Set production environment variables
+
+Import the repository into Vercel with the **Express** framework preset. Use the checked-in `vercel.json`. If you imported an older version using the **Other** preset, reset the build and output directory overrides to their defaults.
+
+Set these values in Vercel under **Settings → Environment Variables → Production**. Redeploy after changing them. [Vercel environment variables](https://vercel.com/docs/environment-variables)
 
 | Variable | Value |
 | --- | --- |
-| `DATA_DIR` | `/app/data`, the persistent volume mount path |
-| `PUBLIC_URL` | The exact Vercel production origin, such as `https://allat-example.vercel.app` or `https://api.example.com`. This controls the dashboard's origin check and secure session cookies. |
-| `ADMIN_SETUP_TOKEN` | A private, one-time setup value. Generate one with `openssl rand -hex 32`. You can remove the variable after claiming the admin account. |
+| `DATABASE_URL` | The pooled Neon connection string from **Connect**. The Neon integration may already supply it. |
+| `ADMIN_SETUP_TOKEN` | Your private first-admin token. Use the one you already added, or generate one with `openssl rand -hex 32`. |
+| `PROVIDER_ENCRYPTION_KEY` | A separate secret. Run `openssl rand -hex 32` and save the resulting 64 hexadecimal characters. Keep this key stable across deployments so Allat can decrypt saved upstream keys. |
+| `PUBLIC_URL` | The exact HTTPS origin you plan to use, such as `https://allat.example.com`. When omitted, Allat uses `VERCEL_PROJECT_PRODUCTION_URL` if Vercel exposes it. |
 
-Railway provides the port and Allat listens on `0.0.0.0` by default. Enter upstream API keys in the Allat **Providers** dashboard. Allat creates the SQLite database and encryption key when the gateway first starts on the volume.
+### 3. Claim and test the gateway
 
-### 2. Deploy the frontend
-
-1. Add a `vercel.json` file at the root of your repository. Replace both instances of `allat-origin.up.railway.app` with the Railway hostname from step 1.
-
-   ```json
-   {
-     "$schema": "https://openapi.vercel.sh/vercel.json",
-     "framework": null,
-     "outputDirectory": "public",
-     "rewrites": [
-       {
-         "source": "/api/:path*",
-         "destination": "https://allat-origin.up.railway.app/api/:path*"
-       },
-       {
-         "source": "/v1/:path*",
-         "destination": "https://allat-origin.up.railway.app/v1/:path*"
-       }
-     ],
-     "headers": [
-       {
-         "source": "/",
-         "headers": [
-           {
-             "key": "Content-Security-Policy",
-             "value": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
-           }
-         ]
-       }
-     ]
-   }
-   ```
-
-2. Push the configuration and import the repository into Vercel. Choose **Other** as the framework preset and leave the build command empty. The frontend uses zero Vercel environment variables in this setup. [Vercel build settings](https://vercel.com/docs/builds/configure-a-build)
-3. Use the assigned production `vercel.app` hostname, or add your domain in **Settings → Domains** and follow the DNS instructions. Set Railway's `PUBLIC_URL` to that exact HTTPS origin and let Railway redeploy. Use the production URL for sign-in and setup. [Vercel custom domains](https://vercel.com/docs/domains/working-with-domains/add-a-domain)
-
-### 3. Verify the deployment
-
-Open the Vercel production URL and select **Set up admin**. Use your setup token, connect a provider, create a key, and call the public Vercel domain.
+Deploy, open the production URL, and select **Set up admin**. Enter your setup token to claim the admin account. Add your upstream API key in **Providers** and create an Allat key under **API keys**.
 
 ```sh
-curl https://allat-example.vercel.app/v1/models \
+curl https://allat.example.com/v1/models \
   -H "Authorization: Bearer $ALLAT_API_KEY"
 ```
 
-Vercel's proxy allows up to 120 seconds before the first byte and between chunks. Test a short streaming request as well as model listing. [Vercel proxy timeouts](https://vercel.com/changelog/cdn-origin-timeout-increased-to-two-minutes)
-
-### Run everything on Vercel Functions
-
-A Vercel-only deployment requires porting the Node server to a Vercel Function handler and migrating the SQLite data layer to a persistent database such as Neon Postgres. That port would also need the database connection string and a stable provider encryption key in Vercel's server environment. Vercel Functions provide a read-only filesystem with temporary scratch space. The walkthrough above uses the existing gateway and storage code. [Vercel runtimes](https://vercel.com/docs/functions/runtimes), [Postgres on Vercel](https://vercel.com/docs/postgres)
+The same Neon configuration also works with `npm start` on a Node host. Set the variables through your shell or process manager. When running Vercel previews with a gateway, use a separate Neon branch and set `PUBLIC_URL` to the preview origin.
 
 Brand marks are from [LobeHub Icons](https://github.com/lobehub/lobe-icons). The font is [Bai Jamjuree](https://fonts.google.com/specimen/Bai+Jamjuree).

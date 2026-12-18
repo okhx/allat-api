@@ -1,0 +1,74 @@
+-- Run in the Neon SQL Editor on the database Allat will use.
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  password TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+  created BIGINT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_unique ON users (lower(username));
+CREATE UNIQUE INDEX IF NOT EXISTS users_first_admin ON users (role) WHERE role = 'admin';
+
+CREATE TABLE IF NOT EXISTS sessions (
+  hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  expires BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS sessions_expiration ON sessions (expires);
+
+CREATE TABLE IF NOT EXISTS invites (
+  id TEXT PRIMARY KEY,
+  hash TEXT NOT NULL UNIQUE,
+  hint TEXT NOT NULL,
+  label TEXT NOT NULL,
+  created BIGINT NOT NULL,
+  expires BIGINT NOT NULL,
+  redeemed_by TEXT REFERENCES users(id),
+  revoked BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  hash TEXT NOT NULL UNIQUE,
+  hint TEXT NOT NULL,
+  label TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  created BIGINT NOT NULL,
+  last_used BIGINT
+);
+
+CREATE INDEX IF NOT EXISTS api_keys_by_user ON api_keys (user_id, created DESC);
+
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  synced BIGINT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS providers_name_unique ON providers (lower(name));
+
+CREATE TABLE IF NOT EXISTS models (
+  id TEXT PRIMARY KEY,
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  upstream_id TEXT NOT NULL,
+  metadata TEXT NOT NULL,
+  overrides TEXT NOT NULL DEFAULT '{}',
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  UNIQUE (provider_id, upstream_id)
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  hits INTEGER NOT NULL,
+  expires BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS rate_limits_expiration ON rate_limits (expires);
+
+COMMIT;

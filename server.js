@@ -1,5 +1,4 @@
 import { createServer } from 'node:http'
-import { DatabaseSync } from 'node:sqlite'
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import { createReadStream, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs'
@@ -8,80 +7,57 @@ import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fields, normalizeModel } from './catalog.js'
+import { openDatabase } from './database.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const publicDir = resolve(root, 'public')
 const dataDir = resolve(process.env.DATA_DIR || resolve(root, 'data'))
+const databaseUrl = process.env.DATABASE_URL
+const vercel = process.env.VERCEL === '1'
 const port = Number(process.env.PORT || 3000)
 const host = process.env.HOST || '0.0.0.0'
-const publicOrigin = process.env.PUBLIC_URL ? new URL(process.env.PUBLIC_URL).origin : null
-const day = 86400_000
-const keyFile = resolve(dataDir, 'provider-encryption.key')
-process.umask(0o077)
-mkdirSync(dataDir, { recursive: true, mode: 0o700 })
-try {
-  writeFileSync(keyFile, randomBytes(32), { flag: 'wx', mode: 0o600 })
-} catch (error) {
-  if (error.code !== 'EEXIST') throw error
+const publicUrl = process.env.PUBLIC_URL || (vercel && process.env.VERCEL_PROJECT_PRODUCTION_URL
+  ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL
+  : null)
+const publicOrigin = publicUrl ? new URL(publicUrl).origin : null
+
+if (vercel && !databaseUrl) throw new Error('Set DATABASE_URL to a pooled Neon connection string.')
+if (vercel && !publicOrigin?.startsWith('https:')) throw new Error('Set PUBLIC_URL to your public HTTPS origin.')
+
+function providerEncryptionKey() {
+  if (databaseUrl) {
+    const secret = process.env.PROVIDER_ENCRYPTION_KEY || ''
+    if (!/^[a-f0-9]{64}$/i.test(secret)) throw new Error('PROVIDER_ENCRYPTION_KEY must be a 32-byte hexadecimal key.')
+    return Buffer.from(secret, 'hex')
+  }
+  const keyFile = resolve(dataDir, 'provider-encryption.key')
+  process.umask(0o077)
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  try {
+    writeFileSync(keyFile, randomBytes(32), { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+  const key = readFileSync(keyFile)
+  if (key.length !== 32) throw new Error('Invalid provider encryption key')
+  return key
 }
-const encryptionKey = readFileSync(keyFile)
-if (encryptionKey.length !== 32) throw new Error('Invalid provider encryption key')
-const db = new DatabaseSync(resolve(dataDir, 'allat.sqlite'))
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  PRAGMA journal_mode = WAL;
-  PRAGMA busy_timeout = 5000;
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password TEXT NOT NULL, role TEXT NOT NULL, created INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
-    hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS invites (
-    id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, hint TEXT NOT NULL, label TEXT NOT NULL,
-    created INTEGER NOT NULL, expires INTEGER NOT NULL, redeemed_by TEXT REFERENCES users(id), revoked INTEGER
-  );
-  CREATE TABLE IF NOT EXISTS api_keys (
-    id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, hint TEXT NOT NULL, label TEXT NOT NULL,
-    user_id TEXT NOT NULL REFERENCES users(id), created INTEGER NOT NULL, last_used INTEGER
-  );
-  CREATE TABLE IF NOT EXISTS providers (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, url TEXT NOT NULL,
-    secret TEXT NOT NULL, synced INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS models (
-    id TEXT PRIMARY KEY, provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
-    upstream_id TEXT NOT NULL, metadata TEXT NOT NULL, overrides TEXT NOT NULL DEFAULT '{}',
-    active INTEGER NOT NULL DEFAULT 1,
-    UNIQUE (provider_id, upstream_id)
-  );
-`)
-const query = sql => db.prepare(sql)
-const hasAdmin = () => Boolean(query("SELECT 1 FROM users WHERE role = 'admin'").get())
+
+const day = 86400_000
+const encryptionKey = providerEncryptionKey()
+const db = openDatabase({ dataDir, connectionString: databaseUrl, vercel })
+const hasAdmin = async (connection = db) => Boolean(await connection.get("SELECT 1 FROM users WHERE role = 'admin'"))
 const token = (prefix, bytes = 24) => prefix + randomBytes(bytes).toString('base64url')
 const digest = value => createHash('sha256').update(value).digest('hex')
 const derive = promisify(scrypt)
 const limitBuckets = new Map()
-let bootstrapToken = hasAdmin() ? null : process.env.ADMIN_SETUP_TOKEN || token('setup_', 24)
+const bootstrapToken = process.env.ADMIN_SETUP_TOKEN || (databaseUrl ? null : token('setup_', 24))
 if (bootstrapToken && bootstrapToken.length < 16) throw new Error('ADMIN_SETUP_TOKEN must contain at least 16 characters')
 
 class HttpError extends Error {
   constructor(status, message) {
     super(message)
     this.status = status
-  }
-}
-
-function transaction(work) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const result = work()
-    db.exec('COMMIT')
-    return result
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
   }
 }
 
@@ -99,8 +75,22 @@ function decrypt(value) {
   return Buffer.concat([cipher.update(encoded.subarray(28)), cipher.final()]).toString('utf8')
 }
 
-function limit(key, max, window = 60_000) {
+let nextRateLimitCleanup = 0
+async function limit(key, max, window = 60_000) {
   const now = Date.now()
+  if (databaseUrl) {
+    if (nextRateLimitCleanup <= now) {
+      nextRateLimitCleanup = now + 600_000
+      await db.run('DELETE FROM rate_limits WHERE expires <= ?', now)
+    }
+    const bucket = await db.get(`INSERT INTO rate_limits (bucket_key, hits, expires) VALUES (?, 1, ?)
+      ON CONFLICT (bucket_key) DO UPDATE SET
+        hits = CASE WHEN rate_limits.expires <= ? THEN 1 ELSE LEAST(rate_limits.hits + 1, ?) END,
+        expires = CASE WHEN rate_limits.expires <= ? THEN excluded.expires ELSE rate_limits.expires END
+      RETURNING hits`, key, now + window, now, max + 1, now)
+    if (bucket.hits > max) throw new HttpError(429, 'Too many requests. Try again shortly.')
+    return
+  }
   if (limitBuckets.size > 2000) {
     for (const [id, entry] of limitBuckets) if (entry.expires <= now) limitBuckets.delete(id)
   }
@@ -143,7 +133,7 @@ async function parseJson(stream, maximum, status = 413) {
 
 function inputText(value, label, max, required = true) {
   const cleaned = typeof value === 'string' ? value.trim() : ''
-  if ((required && !cleaned) || cleaned.length > max) {
+  if ((required && !cleaned) || cleaned.length > max || cleaned.includes('\0')) {
     throw new HttpError(400, `${label} must contain ${required ? '1 to ' : 'at most '}${max} characters.`)
   }
   return cleaned
@@ -167,21 +157,21 @@ function same(first, second) {
   return timingSafeEqual(Buffer.from(digest(first), 'hex'), Buffer.from(digest(second), 'hex'))
 }
 
-function member(req) {
+async function member(req) {
   const session = req.headers.cookie?.match(/(?:^|;\s*)allat_session=([\w-]+)/)?.[1]
   if (!session) return null
-  return query(`SELECT users.id, username, role FROM users JOIN sessions ON users.id = user_id
-    WHERE hash = ? AND expires > ?`).get(digest(session), Date.now()) || null
+  return await db.get(`SELECT users.id, username, role FROM users JOIN sessions ON users.id = user_id
+    WHERE hash = ? AND expires > ?`, digest(session), Date.now()) || null
 }
 
 function sessionCookie(value, maxAge) {
   return `allat_session=${value}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax${publicOrigin?.startsWith('https:') ? '; Secure' : ''}`
 }
 
-function signIn(res, user) {
+async function signIn(res, user) {
   const session = token('ses_')
-  query('DELETE FROM sessions WHERE expires <= ?').run(Date.now())
-  query('INSERT INTO sessions VALUES (?, ?, ?)').run(digest(session), user.id, Date.now() + 7 * day)
+  await db.run('DELETE FROM sessions WHERE expires <= ?', Date.now())
+  await db.run('INSERT INTO sessions VALUES (?, ?, ?)', digest(session), user.id, Date.now() + 7 * day)
   res.setHeader('Set-Cookie', sessionCookie(session, 7 * 86400))
   return json(res, 200, { user: { id: user.id, username: user.username, role: user.role } })
 }
@@ -228,34 +218,39 @@ async function discover(provider) {
   return models
 }
 
-function saveModels(provider, models) {
-  const timestamp = Date.now()
-  query('UPDATE providers SET synced = ? WHERE id = ?').run(timestamp, provider.id)
-  query('UPDATE models SET active = 0 WHERE provider_id = ?').run(provider.id)
-  const existing = query('SELECT id FROM models WHERE provider_id = ? AND upstream_id = ?')
-  const taken = query('SELECT 1 FROM models WHERE id = ?')
-  const insert = query('INSERT INTO models (id, provider_id, upstream_id, metadata) VALUES (?, ?, ?, ?)')
-  const update = query('UPDATE models SET metadata = ?, active = 1 WHERE id = ?')
+async function saveModels(connection, provider, models) {
+  const timestamp = Math.max(Date.now(), (provider.synced || 0) + 1)
+  const rows = await connection.all('SELECT id, provider_id, upstream_id FROM models')
+  const taken = new Set(rows.map(row => row.id))
+  const existing = new Map(rows.filter(row => row.provider_id === provider.id).map(row => [row.upstream_id, row.id]))
+  const alias = provider.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || provider.id
+  const values = []
   for (const [upstreamId, metadata] of models) {
-    const previous = existing.get(provider.id, upstreamId)
-    if (previous) {
-      update.run(JSON.stringify(metadata), previous.id)
-      continue
+    let id = existing.get(upstreamId)
+    if (!id) {
+      id = upstreamId
+      if (taken.has(id)) id = alias + ':' + upstreamId
+      if (taken.has(id)) id = provider.id + ':' + upstreamId
+      while (taken.has(id)) id = randomUUID() + ':' + upstreamId
     }
-    let id = upstreamId
-    if (taken.get(id)) {
-      id = provider.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + ':' + upstreamId
-      if (taken.get(id)) id = provider.id + ':' + upstreamId
-      while (taken.get(id)) id = randomUUID() + ':' + upstreamId
-    }
-    insert.run(id, provider.id, upstreamId, JSON.stringify(metadata))
+    taken.add(id)
+    values.push([id, provider.id, upstreamId, JSON.stringify(metadata)])
+  }
+  await connection.run('UPDATE providers SET synced = ? WHERE id = ?', timestamp, provider.id)
+  await connection.run('UPDATE models SET active = 0 WHERE provider_id = ? AND active = 1', provider.id)
+  for (let start = 0; start < values.length; start += 200) {
+    const batch = values.slice(start, start + 200)
+    await connection.run(`INSERT INTO models (id, provider_id, upstream_id, metadata)
+      VALUES ${batch.map(() => '(?, ?, ?, ?)').join(', ')}
+      ON CONFLICT (provider_id, upstream_id) DO UPDATE SET metadata = excluded.metadata, active = 1`, ...batch.flat())
   }
   return { count: models.size, synced: timestamp }
 }
 
-function liveModels(admin = false) {
-  return query(`SELECT models.id, providers.name AS provider, metadata, overrides
-    FROM models JOIN providers ON provider_id = providers.id WHERE active = 1`).all().map(row => {
+async function liveModels(admin = false) {
+  const rows = await db.all(`SELECT models.id, providers.name AS provider, metadata, overrides
+    FROM models JOIN providers ON provider_id = providers.id WHERE active = 1`)
+  return rows.map(row => {
     const upstream = JSON.parse(row.metadata)
     const overrides = JSON.parse(row.overrides)
     return { id: row.id, ...upstream, ...overrides, provider: row.provider, ...(admin ? { upstream, overrides } : {}) }
@@ -267,12 +262,14 @@ const inferencePaths = new Set(['/chat/completions', '/responses', '/embeddings'
 
 async function gateway(req, res, path) {
   const secret = apiKeyFor(req)
-  const key = secret && query('SELECT id, user_id FROM api_keys WHERE hash = ?').get(digest(secret))
+  const key = secret && await db.get('SELECT id, user_id FROM api_keys WHERE hash = ?', digest(secret))
   if (!key) throw new HttpError(401, 'Provide a valid Allat API key as a Bearer token.')
-  limit('api:' + key.user_id, 120)
-  query('UPDATE api_keys SET last_used = ? WHERE id = ?').run(Date.now(), key.id)
+  await limit('api:' + key.user_id, 120)
+  if (!await db.run('UPDATE api_keys SET last_used = ? WHERE id = ?', Date.now(), key.id)) {
+    throw new HttpError(401, 'This Allat API key was revoked.')
+  }
   if (req.method === 'GET' && path === '/models') {
-    const data = liveModels().map(model => ({
+    const data = (await liveModels()).map(model => ({
       id: model.id, object: 'model', created: 0, owned_by: model.company
     }))
     return json(res, 200, { object: 'list', data })
@@ -280,15 +277,15 @@ async function gateway(req, res, path) {
   if (req.method === 'GET' && path.startsWith('/models/')) {
     let modelId
     try { modelId = decodeURIComponent(path.slice('/models/'.length)) } catch { throw new HttpError(400, 'Invalid model ID.') }
-    const model = liveModels().find(row => row.id === modelId)
+    const model = (await liveModels()).find(row => row.id === modelId)
     if (!model) throw new HttpError(404, 'Model is not available.')
     return json(res, 200, { id: model.id, object: 'model', created: 0, owned_by: model.company })
   }
   if (req.method !== 'POST' || !inferencePaths.has(path)) throw new HttpError(404, 'API endpoint not found.')
   const body = await parseJson(req, 16 * 1024 * 1024)
   if (typeof body.model !== 'string') throw new HttpError(400, 'Specify a model ID from GET /v1/models.')
-  const model = query(`SELECT upstream_id, url, secret FROM models JOIN providers ON provider_id = providers.id
-    WHERE models.id = ? AND active = 1`).get(body.model)
+  const model = await db.get(`SELECT upstream_id, url, secret FROM models JOIN providers ON provider_id = providers.id
+    WHERE models.id = ? AND active = 1`, body.model)
   if (!model) throw new HttpError(404, 'Model is not available.')
   const abort = new AbortController()
   res.once('close', () => abort.abort())
@@ -298,7 +295,7 @@ async function gateway(req, res, path) {
       method: 'POST', redirect: 'error',
       headers: { Authorization: 'Bearer ' + decrypt(model.secret), 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ ...body, model: model.upstream_id }),
-      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300_000)])
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(vercel ? 285_000 : 300_000)])
     })
   } catch { throw new HttpError(502, 'The upstream provider did not respond.') }
   if (!upstream.ok) {
@@ -329,16 +326,16 @@ async function dashboard(req, res, path) {
     }
   }
 
-  const user = member(req)
-  if (method === 'GET' && path === '/session') return json(res, 200, { user, setupRequired: !hasAdmin() })
+  const user = await member(req)
+  if (method === 'GET' && path === '/session') return json(res, 200, { user, setupRequired: !user && !await hasAdmin() })
 
   if (method === 'POST' && ['/setup', '/register', '/login'].includes(path)) {
-    // The direct peer address is used so callers cannot bypass the limit with a spoofed proxy header.
-    limit('auth:' + req.socket.remoteAddress, 20, 5 * 60_000)
+    const clientIp = (vercel && req.headers['x-vercel-forwarded-for']) || req.socket.remoteAddress
+    await limit('auth:' + digest(String(clientIp)), 20, 5 * 60_000)
     const body = await parseJson(req, 8192)
     const { username, password } = credentials(body, path !== '/login')
     if (path === '/login') {
-      const account = query('SELECT * FROM users WHERE username = ?').get(username)
+      const account = await db.get('SELECT * FROM users WHERE lower(username) = lower(?)', username)
       const encoded = await passwordHash(password, account?.password.split(':')[0] || 'allat-login-placeholder')
       if (!account || !same(encoded, account.password)) throw new HttpError(401, 'Username or password is incorrect.')
       return signIn(res, account)
@@ -346,75 +343,80 @@ async function dashboard(req, res, path) {
     const code = inputText(body.code, path === '/setup' ? 'Setup code' : 'Invite code', 200)
     const account = { id: randomUUID(), username, role: path === '/setup' ? 'admin' : 'member' }
     const encoded = await passwordHash(password)
-    transaction(() => {
+    await db.transaction('accounts', async connection => {
       let invite
       if (path === '/setup') {
-        if (hasAdmin() || !bootstrapToken) throw new HttpError(409, 'The administrator account is already set up.')
+        if (await hasAdmin(connection)) throw new HttpError(409, 'The administrator account is already set up.')
+        if (!bootstrapToken) throw new HttpError(503, 'Set ADMIN_SETUP_TOKEN on the server before claiming the workspace.')
         if (!same(bootstrapToken, code)) throw new HttpError(403, 'Setup code is incorrect.')
       } else {
-        invite = query('SELECT id FROM invites WHERE hash = ? AND expires > ? AND redeemed_by IS NULL AND revoked IS NULL').get(digest(code), Date.now())
+        invite = await connection.get('SELECT id FROM invites WHERE hash = ? AND expires > ? AND redeemed_by IS NULL AND revoked IS NULL', digest(code), Date.now())
         if (!invite) throw new HttpError(403, 'This invite is invalid, expired or already used.')
       }
-      if (query('SELECT 1 FROM users WHERE username = ?').get(username)) throw new HttpError(409, 'That username is already in use.')
-      query('INSERT INTO users VALUES (?, ?, ?, ?, ?)').run(account.id, username, encoded, account.role, Date.now())
-      if (invite) query('UPDATE invites SET redeemed_by = ? WHERE id = ?').run(account.id, invite.id)
+      if (await connection.get('SELECT 1 FROM users WHERE lower(username) = lower(?)', username)) throw new HttpError(409, 'That username is already in use.')
+      await connection.run('INSERT INTO users VALUES (?, ?, ?, ?, ?)', account.id, username, encoded, account.role, Date.now())
+      if (invite && !await connection.run(`UPDATE invites SET redeemed_by = ?
+        WHERE id = ? AND revoked IS NULL AND redeemed_by IS NULL AND expires > ?`, account.id, invite.id, Date.now())) {
+        throw new HttpError(403, 'This invite is invalid, expired or already used.')
+      }
     })
-    if (path === '/setup') bootstrapToken = null
     return signIn(res, account)
   }
   if (method === 'POST' && path === '/logout') {
     const session = req.headers.cookie?.match(/(?:^|;\s*)allat_session=([\w-]+)/)?.[1]
-    if (session) query('DELETE FROM sessions WHERE hash = ?').run(digest(session))
+    if (session) await db.run('DELETE FROM sessions WHERE hash = ?', digest(session))
     res.setHeader('Set-Cookie', sessionCookie('', 0))
     return json(res, 200, {})
   }
   if (!user) throw new HttpError(401, 'Sign in to access the workspace.')
-  if (method === 'GET' && path === '/models') return json(res, 200, { models: liveModels(user.role === 'admin') })
+  if (method === 'GET' && path === '/models') return json(res, 200, { models: await liveModels(user.role === 'admin') })
 
   if (path === '/keys' && method === 'GET') {
-    const keys = query('SELECT id, label, hint, created, last_used FROM api_keys WHERE user_id = ? ORDER BY created DESC').all(user.id)
+    const keys = await db.all('SELECT id, label, hint, created, last_used FROM api_keys WHERE user_id = ? ORDER BY created DESC', user.id)
     return json(res, 200, { keys })
   }
   if (path === '/keys' && method === 'POST') {
     const label = inputText((await parseJson(req, 8192)).label, 'Key name', 80)
-    if (query('SELECT count(*) AS total FROM api_keys WHERE user_id = ?').get(user.id).total >= 25) {
-      throw new HttpError(409, 'Revoke an existing key before creating another.')
-    }
-    const secret = token('allat_', 32)
-    query('INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL)').run(randomUUID(), digest(secret), secret.slice(0, 13), label, user.id, Date.now())
+    const secret = await db.transaction('keys:' + user.id, async connection => {
+      const { total } = await connection.get('SELECT count(*) AS total FROM api_keys WHERE user_id = ?', user.id)
+      if (total >= 25) throw new HttpError(409, 'Revoke an existing key before creating another.')
+      const generated = token('allat_', 32)
+      await connection.run('INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, ?, NULL)', randomUUID(), digest(generated), generated.slice(0, 13), label, user.id, Date.now())
+      return generated
+    })
     return json(res, 201, { secret })
   }
   const keyId = path.match(/^\/keys\/([\w-]+)$/)?.[1]
   if (keyId && method === 'DELETE') {
-    if (!query('DELETE FROM api_keys WHERE id = ? AND user_id = ?').run(keyId, user.id).changes) throw new HttpError(404, 'Key not found.')
+    if (!await db.run('DELETE FROM api_keys WHERE id = ? AND user_id = ?', keyId, user.id)) throw new HttpError(404, 'Key not found.')
     return json(res, 200, {})
   }
 
   if (user.role !== 'admin') throw new HttpError(403, 'Administrator access is required.')
 
   if (path === '/invites' && method === 'GET') {
-    const invites = query(`SELECT invites.id, label, hint, created, expires, revoked, username AS redeemed_by
-      FROM invites LEFT JOIN users ON users.id = invites.redeemed_by ORDER BY created DESC`).all()
+    const invites = await db.all(`SELECT invites.id, label, hint, invites.created, expires, revoked, username AS redeemed_by
+      FROM invites LEFT JOIN users ON users.id = invites.redeemed_by ORDER BY invites.created DESC`)
     return json(res, 200, { invites })
   }
   if (path === '/invites' && method === 'POST') {
     const label = inputText((await parseJson(req, 8192)).label, 'Invite name', 80)
     const secret = token('invite_', 16)
     const now = Date.now()
-    query('INSERT INTO invites VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)').run(randomUUID(), digest(secret), secret.slice(0, 13), label, now, now + 7 * day)
+    await db.run('INSERT INTO invites VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)', randomUUID(), digest(secret), secret.slice(0, 13), label, now, now + 7 * day)
     return json(res, 201, { secret })
   }
   const inviteId = path.match(/^\/invites\/([\w-]+)$/)?.[1]
   if (inviteId && method === 'DELETE') {
-    if (!query('UPDATE invites SET revoked = ? WHERE id = ? AND redeemed_by IS NULL AND revoked IS NULL').run(Date.now(), inviteId).changes) {
+    if (!await db.run('UPDATE invites SET revoked = ? WHERE id = ? AND redeemed_by IS NULL AND revoked IS NULL', Date.now(), inviteId)) {
       throw new HttpError(404, 'Active invite not found.')
     }
     return json(res, 200, {})
   }
 
   if (path === '/providers' && method === 'GET') {
-    const providers = query(`SELECT providers.id, providers.name, url, synced, count(models.id) AS model_count
-      FROM providers LEFT JOIN models ON provider_id = providers.id AND active = 1 GROUP BY providers.id ORDER BY providers.name`).all()
+    const providers = await db.all(`SELECT providers.id, providers.name, url, synced, count(models.id) AS model_count
+      FROM providers LEFT JOIN models ON provider_id = providers.id AND active = 1 GROUP BY providers.id ORDER BY providers.name`)
     return json(res, 200, { providers })
   }
   if (path === '/providers' && method === 'POST') {
@@ -424,20 +426,20 @@ async function dashboard(req, res, path) {
       url: providerUrl(body.url), secret: encrypt(inputText(body.key, 'API key', 4096))
     }
     const models = await discover(provider)
-    const result = transaction(() => {
-      if (query('SELECT 1 FROM providers WHERE name = ?').get(provider.name)) throw new HttpError(409, 'A provider with this name already exists.')
-      query('INSERT INTO providers VALUES (?, ?, ?, ?, ?)').run(provider.id, provider.name, provider.url, provider.secret, 0)
-      return saveModels(provider, models)
+    const result = await db.transaction('catalog', async connection => {
+      if (await connection.get('SELECT 1 FROM providers WHERE lower(name) = lower(?)', provider.name)) throw new HttpError(409, 'A provider with this name already exists.')
+      await connection.run('INSERT INTO providers VALUES (?, ?, ?, ?, ?)', provider.id, provider.name, provider.url, provider.secret, 0)
+      return saveModels(connection, provider, models)
     })
     return json(res, 201, result)
   }
   const providerMatch = path.match(/^\/providers\/([\w-]+)(\/sync)?$/)
   if (providerMatch) {
     const [, id, sync] = providerMatch
-    const provider = query('SELECT * FROM providers WHERE id = ?').get(id)
+    const provider = await db.get('SELECT * FROM providers WHERE id = ?', id)
     if (!provider) throw new HttpError(404, 'Provider not found.')
     if (method === 'DELETE' && !sync) {
-      query('DELETE FROM providers WHERE id = ?').run(id)
+      await db.transaction('catalog', connection => connection.run('DELETE FROM providers WHERE id = ?', id))
       return json(res, 200, {})
     }
     if ((method === 'POST' && sync) || (method === 'PATCH' && !sync)) {
@@ -452,13 +454,13 @@ async function dashboard(req, res, path) {
         if (key) updated.secret = encrypt(key)
       }
       const models = await discover(updated)
-      const result = transaction(() => {
-        const current = query('SELECT * FROM providers WHERE id = ?').get(id)
+      const result = await db.transaction('catalog', async connection => {
+        const current = await connection.get('SELECT * FROM providers WHERE id = ?', id)
         if (!current || current.url !== provider.url || current.secret !== provider.secret || current.synced !== provider.synced) {
           throw new HttpError(409, 'This provider changed while syncing. Refresh and try again.')
         }
-        if (method === 'PATCH') query('UPDATE providers SET url = ?, secret = ? WHERE id = ?').run(updated.url, updated.secret, id)
-        return saveModels(updated, models)
+        if (method === 'PATCH') await connection.run('UPDATE providers SET url = ?, secret = ? WHERE id = ?', updated.url, updated.secret, id)
+        return saveModels(connection, updated, models)
       })
       return json(res, 200, result)
     }
@@ -477,7 +479,7 @@ async function dashboard(req, res, path) {
       }
       overrides[field] = value
     }
-    if (!query('UPDATE models SET overrides = ? WHERE id = ? AND active = 1').run(JSON.stringify(overrides), id).changes) {
+    if (!await db.run('UPDATE models SET overrides = ? WHERE id = ? AND active = 1', JSON.stringify(overrides), id)) {
       throw new HttpError(404, 'Model not found.')
     }
     return json(res, 200, {})
@@ -487,7 +489,7 @@ async function dashboard(req, res, path) {
 
 const mime = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' }
 
-async function serve(req, res) {
+export async function serve(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('X-Frame-Options', 'DENY')
   res.setHeader('Referrer-Policy', 'same-origin')
@@ -515,12 +517,21 @@ async function serve(req, res) {
     if (res.headersSent) return res.destroy()
     const status = error instanceof HttpError ? error.status : 500
     if (status === 500) console.error(error.message)
-    const message = status === 500 ? 'Something went wrong on the server.' : error.message
+    const message = status === 500
+      ? (databaseUrl && error.code === '42P01' ? 'Database schema is missing. Run schema.sql in your database.' : 'Something went wrong on the server.')
+      : error.message
     return json(res, status, { error: { message, type: status >= 500 ? 'server_error' : 'invalid_request_error' } })
   }
 }
 
-createServer(serve).listen(port, host, () => {
-  console.log(`Allat API listening on ${publicOrigin || 'http://localhost:' + port}`)
-  if (bootstrapToken) console.log(process.env.ADMIN_SETUP_TOKEN ? 'Set up the first administrator with ADMIN_SETUP_TOKEN.' : 'First administrator setup code: ' + bootstrapToken)
-})
+if (import.meta.main) {
+  const setupRequired = !await hasAdmin()
+  createServer(serve).listen(port, host, () => {
+    console.log(`Allat API listening on ${publicOrigin || 'http://localhost:' + port}`)
+    if (setupRequired && bootstrapToken) {
+      console.log(process.env.ADMIN_SETUP_TOKEN ? 'Set up the first administrator with ADMIN_SETUP_TOKEN.' : 'First administrator setup code: ' + bootstrapToken)
+    } else if (setupRequired) {
+      console.log('Set ADMIN_SETUP_TOKEN to enable first-time administrator setup.')
+    }
+  })
+}
