@@ -94,6 +94,7 @@ tr:hover td{background:#fffbfd}
 .brand.anthropic{background:#fcf0e8;border-color:#f6e5d8}
 .brand.deepseek{background:#eff0ff;border-color:#e8e9fc}
 .brand.google{background:#edf6fe;border-color:#e3edf7}
+.brand.zai{background:#edf1ff;border-color:#e3e9fb}
 .model-title{font-size:14px;font-weight:700}
 .model-id,.mono{font-family:var(--mono);font-size:11px}
 .model-id{color:#7d6d7b;margin-top:4px;max-width:260px;overflow:hidden;text-overflow:ellipsis}

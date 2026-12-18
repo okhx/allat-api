@@ -6,7 +6,7 @@ import { resolve, extname, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { fields, normalizeModel } from './catalog.js'
+import { detectModelCompany, fields, normalizeModel } from './catalog.js'
 import { openDatabase } from './database.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
@@ -248,10 +248,11 @@ async function saveModels(connection, provider, models) {
 }
 
 async function liveModels(admin = false) {
-  const rows = await db.all(`SELECT models.id, providers.name AS provider, metadata, overrides
+  const rows = await db.all(`SELECT models.id, upstream_id, providers.name AS provider, metadata, overrides
     FROM models JOIN providers ON provider_id = providers.id WHERE active = 1`)
   return rows.map(row => {
     const upstream = JSON.parse(row.metadata)
+    upstream.company = detectModelCompany(row.upstream_id, upstream.name, upstream.company) || upstream.company
     const overrides = JSON.parse(row.overrides)
     return { id: row.id, ...upstream, ...overrides, provider: row.provider, ...(admin ? { upstream, overrides } : {}) }
   }).sort((a, b) => a.company.localeCompare(b.company) || a.name.localeCompare(b.name))

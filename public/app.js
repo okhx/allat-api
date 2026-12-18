@@ -37,21 +37,9 @@ const logos = {
   OpenAI: 'openai', Anthropic: 'claude-color', DeepSeek: 'deepseek-color', Google: 'gemini-color',
   Meta: 'meta-color', Mistral: 'mistral-color', Qwen: 'qwen-color', xAI: 'xai',
   Cohere: 'cohere-color', Perplexity: 'perplexity-color', Microsoft: 'microsoft-color', NVIDIA: 'nvidia-color',
-  Amazon: 'amazon'
+  Amazon: 'amazon', 'Z.ai': 'chatglm-color'
 }
-
-const sampleModels = [
-  ['GPT-4.1', 'gpt-4.1', 'OpenAI', 2, 8, 1047576, null, 32768],
-  ['Claude Sonnet 4', 'anthropic/claude-sonnet-4', 'Anthropic', 3, 15, 200000, null, 64000],
-  ['DeepSeek R1', 'deepseek/deepseek-r1', 'DeepSeek', 0.55, 2.19, 64000, null, 8000],
-  ['Gemini 2.5 Pro', 'google/gemini-2.5-pro', 'Google', 1.25, 10, 1048576, null, 65536],
-  ['GPT-4.1 Mini', 'gpt-4.1-mini', 'OpenAI', 0.40, 1.60, 1047576, null, 32768],
-  ['DeepSeek V3', 'deepseek/deepseek-chat', 'DeepSeek', 0.28, 0.42, 64000, null, 8000],
-  ['Claude Haiku 3.5', 'anthropic/claude-3.5-haiku', 'Anthropic', 0.80, 4, 200000, null, 8192],
-  ['Gemini 2.5 Flash', 'google/gemini-2.5-flash', 'Google', 0.30, 2.50, 1048576, null, 65536]
-].map(([name, id, company, inputPrice, outputPrice, context, maxInput, maxOutput]) => (
-  { name, id, company, inputPrice, outputPrice, context, maxInput, maxOutput }
-))
+const companyLogos = { Google: 'google-color', 'Z.ai': 'zai' }
 
 const columns = [
   ['inputPrice', 'Input / 1M', 'Input price in USD per million tokens'],
@@ -125,14 +113,15 @@ function topbar() {
   </header>`
 }
 
-function logoImg(company) {
-  return Object.hasOwn(logos, company) ? `<img src="/brands/${logos[company]}.svg" alt="">` : ''
+function logoImg(company, companyMark = false) {
+  if (!Object.hasOwn(logos, company)) return ''
+  const logo = companyMark && Object.hasOwn(companyLogos, company) ? companyLogos[company] : logos[company]
+  return `<img src="/brands/${logo}.svg" alt="">`
 }
 
-function brand(company, compact = false) {
+function brand(company) {
   const image = logoImg(company)
-  if (compact) return image
-  const className = Object.hasOwn(logos, company) ? company.toLowerCase() : ''
+  const className = image ? company.toLowerCase().replace(/[^a-z0-9]/g, '') : ''
   return `<span class="brand ${className}" aria-hidden="true">${image || e((company || '?')[0].toUpperCase())}</span>`
 }
 
@@ -144,11 +133,9 @@ function displayMetric(value, price) {
   return numberFormat.format(value)
 }
 
-const currentModels = () => state.user ? state.models : sampleModels
-
 function filteredModels() {
   const search = state.search.trim().toLowerCase()
-  const list = currentModels().filter(model => (
+  const list = state.models.filter(model => (
     (!state.company || model.company === state.company) &&
     (!search || [model.name, model.id, model.company, model.provider].some(value => value?.toLowerCase().includes(search)))
   ))
@@ -167,7 +154,7 @@ function modelRows() {
   const list = filteredModels()
   if (state.bootError || state.error || state.pending) return `<tr><td class="empty" colspan="8">${e(state.bootError || state.error || 'Loading models…')}</td></tr>`
   if (!list.length) {
-    const hasModels = currentModels().length
+    const hasModels = state.models.length
     return `<tr><td class="empty" colspan="8"><h3>${hasModels ? 'No matching models' : 'No live models yet'}</h3>
       ${hasModels ? 'Try a different search or company.' : 'Models appear here when an administrator connects a provider.'}
       ${!hasModels && state.user?.role === 'admin' ? '<br><a class="btn primary" href="#providers">Manage providers</a>' : ''}
@@ -175,7 +162,7 @@ function modelRows() {
   }
   return list.map(model => `<tr>
     <td><div class="model-cell">${brand(model.company)}<div><div class="model-title">${e(model.name)}</div><div class="model-id" title="${e(model.id)}">${e(model.id)}</div></div></div></td>
-    <td class="company"><span class="company-label">${model.company === 'Google' ? '<img src="/brands/google-color.svg" alt="">' : logoImg(model.company)}${e(model.company)}</span></td>
+    <td class="company"><span class="company-label">${logoImg(model.company, true)}${e(model.company)}</span></td>
     ${columns.map(([field], index) => `<td class="metric">${displayMetric(model[field], index < 2)}</td>`).join('')}
     <td><div class="row-actions">
       ${iconButton('Copy model ID', 'copy', 'copy', `data-value="${e(model.id)}"`)}
@@ -186,7 +173,7 @@ function modelRows() {
 
 function modelCount() {
   const count = filteredModels().length
-  const total = currentModels().length
+  const total = state.models.length
   return state.pending ? 'Loading models…' : count === total ? `${total} ${total === 1 ? 'model' : 'models'}` : `${count} of ${total} models`
 }
 
@@ -196,24 +183,25 @@ function sortHeader(field, label, title = label) {
 }
 
 function modelPage() {
-  const companies = [...new Set(currentModels().map(model => model.company))]
-  const tagline = 'Explore models, compare pricing and find the right fit.'
-  return `<section class="hero" aria-labelledby="hero-title">
+  const hero = `<section class="hero" aria-labelledby="hero-title">
     <canvas id="orbit" aria-hidden="true"></canvas>
     <div class="hero-copy">
       <div class="eyebrow">${icon('spark')} ALLAT AI GATEWAY</div>
       <h1 id="hero-title">Many models. One API.</h1>
-      <p>Explore and connect to AI models through a single endpoint.</p>
+      <p>${state.user ? 'Explore and connect to AI models through a single endpoint.' : 'Sign in to browse available models and create an API key.'}</p>
       <a class="btn" href="#docs">${icon('terminal')} API quickstart ${icon('arrow')}</a>
     </div>
-  </section>
+  </section>`
+  if (!state.user) return hero + (state.bootError ? `<p class="section page-error" role="alert">${e(state.bootError)}</p>` : '')
+  const companies = [...new Set(state.models.map(model => model.company))]
+  return hero + `
   <section class="section" aria-labelledby="catalog-title">
-    <div class="section-heading"><div><h2 id="catalog-title">Model catalog</h2><p>${tagline}</p></div>
-      ${state.user ? '<span class="pill live"><span class="dot"></span> Live catalog</span>' : '<span class="pill">Preview catalog</span>'}
+    <div class="section-heading"><div><h2 id="catalog-title">Model catalog</h2><p>Explore models, compare pricing and find the right fit.</p></div>
+      <span class="pill live"><span class="dot"></span> Live catalog</span>
     </div>
     <div class="toolbar">
       <div class="filters" aria-label="Filter by company">
-        ${['', ...companies].map(company => `<button type="button" class="filter${state.company === company ? ' selected' : ''}" aria-pressed="${state.company === company}" data-action="filter" data-value="${e(company)}">${company ? brand(company, true) + e(company) : icon('layers') + 'All models'}</button>`).join('')}
+        ${['', ...companies].map(company => `<button type="button" class="filter${state.company === company ? ' selected' : ''}" aria-pressed="${state.company === company}" data-action="filter" data-value="${e(company)}">${company ? logoImg(company, true) + e(company) : icon('layers') + 'All models'}</button>`).join('')}
       </div>
       <label class="search">${icon('search')}<input type="search" id="search" aria-label="Search models" placeholder="Search models…" value="${e(state.search)}"><kbd aria-hidden="true">/</kbd></label>
     </div>
@@ -224,10 +212,9 @@ function modelPage() {
           ${columns.map(column => sortHeader(...column)).join('')}<th scope="col" aria-label="Actions"></th>
         </tr></thead><tbody id="model-rows">${modelRows()}</tbody></table>
       </div>
-      <div class="table-foot"><span id="model-count" aria-live="polite">${modelCount()}</span><span>${state.user ? 'USD per 1M tokens · — means unavailable' : 'Example data · Prices in USD per 1M tokens'}</span></div>
+      <div class="table-foot"><span id="model-count" aria-live="polite">${modelCount()}</span><span>USD per 1M tokens · — means unavailable</span></div>
     </div>
-    <footer class="site-foot"><span>${state.user ? 'Catalog data comes from connected providers.' : 'Sign in to see models available through your gateway.'}</span>
-    ${state.setupRequired ? '<button class="text-btn" type="button" data-action="setup">Set up administrator</button>' : '<a href="#docs">API reference</a>'}</footer>
+    <footer class="site-foot"><span>Catalog data comes from connected providers.</span><a href="#docs">API reference</a></footer>
   </section>`
 }
 

@@ -6,6 +6,7 @@ const brands = [
   ['Meta', /^(meta(?:-llama)?|llama)/i],
   ['Mistral', /^(mistral|mixtral|codestral|devstral|pixtral)/i],
   ['Qwen', /^(qwen|qwq|qvq|alibaba|tongyi)/i],
+  ['Z.ai', /^(?:(?:z[. _-]?ai|zhipu(?:[. _-]?ai)?)(?=$|[/:. _-])|(?:chat)?glm(?=$|[\d/:. _-]))/i],
   ['xAI', /^(x[-_]?ai|grok)/i],
   ['Cohere', /^(cohere|command[-_])/i],
   ['Perplexity', /^(perplexity|sonar)/i],
@@ -30,11 +31,15 @@ const perMillion = value => {
   return cost === null || !Number.isFinite(cost * 1e6) ? null : Number((cost * 1e6).toPrecision(12))
 }
 
+export function detectModelCompany(id, name, owner) {
+  const signals = [id, ...id.split('/').reverse(), name, owner]
+  return signals.map(value => brands.find(([, pattern]) => typeof value === 'string' && pattern.test(value))?.[0]).find(Boolean)
+}
+
 export function normalizeModel(model, provider) {
   const id = model.id
   const name = typeof model.name === 'string' ? model.name.trim().slice(0, 160) : ''
-  const signals = [id, ...id.split('/').reverse(), name, model.owned_by].filter(value => typeof value === 'string')
-  const company = signals.map(value => brands.find(([, pattern]) => pattern.test(value))?.[0]).find(Boolean) || provider
+  const company = detectModelCompany(id, name, model.owned_by) || provider
   const top = model.top_provider || {}
   const pricing = model.pricing || {}
   return {
