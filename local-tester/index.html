@@ -18,6 +18,7 @@
 <label>Model<select id="model"></select></label>
 <label>Test endpoint<select id="endpoint"><option value="chat">Chat completions</option><option value="responses">Responses</option><option value="embeddings">Embeddings</option></select></label>
 <button type="button" class="test" id="run">Test selected model</button>
+<button type="button" id="ping">Ping selected model</button>
 </section>
 <p id="status" role="status"></p>
 <pre id="result" hidden></pre>
@@ -43,6 +44,7 @@ form.addEventListener('submit', event => {
   run('models')
 })
 document.querySelector('#run').addEventListener('click', () => run(endpoint.value))
+document.querySelector('#ping').addEventListener('click', () => run('ping'))
 
 async function run(action) {
   if (!form.reportValidity()) return
@@ -54,7 +56,7 @@ async function run(action) {
     models.hidden = true
   }
   result.hidden = true
-  status.textContent = action === 'models' ? 'Fetching models…' : 'Sending a test request…'
+  status.textContent = action === 'models' ? 'Fetching models…' : action === 'ping' ? 'Pinging model…' : 'Sending a test request…'
   try {
     const response = await fetch('/test', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -71,6 +73,9 @@ async function run(action) {
       tested = fields.url
       models.hidden = data.models.length === 0
       status.textContent = 'HTTP ' + data.status + ' · ' + data.models.length + ' models · ' + data.elapsed + ' ms'
+    } else if (action === 'ping') {
+      const speed = data.tps == null ? 'TPS unavailable' : data.tps.toFixed(1) + ' tokens/sec'
+      status.textContent = 'First output ' + data.firstOutput + ' ms · Total ' + data.elapsed + ' ms · ' + speed
     } else if (tested === fields.url) {
       status.textContent = 'HTTP ' + data.status + ' · Model responded · ' + data.elapsed + ' ms'
       result.textContent = JSON.stringify(data.data, null, 2).split(fields.key).join('[redacted]')

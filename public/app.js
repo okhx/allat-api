@@ -56,7 +56,7 @@ const pages = {
   wallet: ['Balance', 'wallet'], providers: ['Providers', 'server'], invites: ['Invitations', 'invite']
 }
 const state = {
-  user: null, setupRequired: false, sessionKnown: false, models: [], keys: [], providers: [], invites: [], wallet: null,
+  user: null, setupRequired: false, registrationOpen: true, sessionKnown: false, models: [], keys: [], providers: [], invites: [], promos: [], wallet: null,
   company: '', search: '', sort: '', direction: 1, error: '', pending: false, bootError: '', selected: new Set()
 }
 let loadVersion = 0
@@ -109,7 +109,7 @@ function topbar() {
     ? button('Sign out', 'logout', { type: 'quiet', glyph: 'logOut' })
     : button('Sign in', 'login', { type: 'quiet' }) + (state.setupRequired
       ? button('Set up admin', 'setup', { type: 'primary', glyph: 'lock' })
-      : button('Use invite', 'register', { type: 'primary', glyph: 'arrowUp' }))
+      : state.registrationOpen ? button('Use invite', 'register', { type: 'primary', glyph: 'arrowUp' }) : '')
   return `<header class="topbar">
     <div class="crumbs"><span>Workspace</span>${icon('chevron')}<strong>${pages[page()][0]}</strong></div>
     <div class="actions">${actions}</div>
@@ -273,7 +273,7 @@ function errorOrLoading() {
 function signedOut(title, description) {
   return heading(title, description) + `<section class="panel"><h2>Sign in to your workspace</h2>
     <p>Use your account to manage access to the Allat gateway.</p>
-    ${button('Sign in', 'login', { type: 'primary' })} ${button('Use invite', 'register')}
+    ${button('Sign in', 'login', { type: 'primary' })} ${state.registrationOpen ? button('Use invite', 'register') : ''}
   </section>`
 }
 
@@ -305,7 +305,7 @@ function walletView() {
   const entries = ledger.map(entry => `<tr><td>${date(entry.created)}</td><td>${e(entry.label)}</td>
     <td class="mono">${entry.amount > 0 ? '+' : ''}${credits(entry.amount)}</td></tr>`).join('')
   return heading('Balance', 'Use credits for paid model requests.',
-    paymentsEnabled ? button('Top up with crypto', 'create-topup', { type: 'primary', glyph: 'plus' }) : '') +
+    `<div class="actions provider-actions">${button('Redeem promo code', 'redeem-promo')}${paymentsEnabled ? button('Top up with crypto', 'create-topup', { type: 'primary', glyph: 'plus' }) : ''}</div>`) +
     `<section class="panel balance-panel"><p>Available balance</p><h2>${credits(balance)} <span>credits</span></h2>
     ${paymentsEnabled ? '<p>Top-ups are priced in USD. Each US dollar adds one Allat credit.</p>' : '<p>Crypto top-ups are unavailable.</p>'}</section>
     <section class="section wallet-section"><h2>Top-ups</h2>${invoices ? table('Top-ups', ['Created', 'Credits', 'Payment method', 'Status', 'Action'], invoices) : '<p class="subtle">No top-ups yet.</p>'}</section>
@@ -338,10 +338,19 @@ function invitesPage() {
       <td>${date(invite.expires)}</td><td>${e(invite.redeemed_by || '—')}</td>
       <td>${status === 'Active' ? button('Revoke', 'revoke-invite', { type: 'quiet danger', attrs: `data-id="${invite.id}"` }) : ''}</td></tr>`
   }).join('')
+  const promoRows = state.promos.map(promo => `<tr><td>${e(promo.label)}</td><td class="mono">${e(promo.hint)}…</td>
+    <td>${credits(promo.amount)}</td><td>${promo.uses} / ${promo.max_uses}</td>
+    <td>${promo.revoked ? 'Revoked' : promo.uses >= promo.max_uses ? 'Used up' : button('Revoke', 'revoke-promo', { type: 'quiet danger', attrs: `data-id="${e(promo.id)}"` })}</td></tr>`).join('')
   return heading('Invitations', 'Create single-use codes for new members. Codes expire after seven days.',
-    button('Create invite', 'create-invite', { type: 'primary', glyph: 'plus' })) + (errorOrLoading() || (rows ?
+    button('Create invite', 'create-invite', { type: 'primary', glyph: 'plus' })) + (errorOrLoading() || (
+    `<section class="panel"><h2>Invite registration is ${state.registrationOpen ? 'open' : 'closed'}</h2>
+      <p>Closing registration pauses invite sign-ups. Existing members can still sign in.</p>
+      ${button(state.registrationOpen ? 'Close registration' : 'Open registration', 'toggle-registration')}</section>` + (rows ?
     table('Invitations', ['Name', 'Code prefix', 'Status', 'Expires', 'Redeemed by', 'Action'], rows) :
-    '<section class="panel empty"><h3>No invitations yet</h3><p>Create an invite code and share it with the person you want to add.</p></section>'))
+    '<section class="panel empty"><h3>No invitations yet</h3><p>Create an invite code and share it with the person you want to add.</p></section>') +
+    `<section class="section"><div class="page-heading"><div><h2>Promo codes</h2><p>Give members credits they can redeem once per code.</p></div>
+    ${button('Create promo code', 'create-promo', { type: 'primary', glyph: 'plus' })}</div>
+    ${promoRows ? table('Promo codes', ['Name', 'Code prefix', 'Credits', 'Redemptions', 'Status'], promoRows) : '<p class="subtle">No promo codes yet.</p>'}</section>`))
 }
 
 function docsPage() {
@@ -405,6 +414,10 @@ async function load() {
     const result = await api(current === 'models' && !state.user ? 'catalog' : current)
     if (version !== loadVersion) return
     state[current] = current === 'wallet' ? result : result[current]
+    if (current === 'invites') {
+      state.registrationOpen = result.registrationOpen
+      state.promos = result.promos
+    }
     if (current === 'models') {
       if (!state.models.some(model => model.company === state.company)) state.company = ''
       const keys = new Set(state.models.map(model => model.key))
@@ -444,6 +457,10 @@ function formMarkup(action, fields, submit) {
 }
 
 function authDialog(mode) {
+  if (mode === 'register' && !state.registrationOpen) {
+    flash('Invite registration is currently closed.')
+    return
+  }
   const setup = mode === 'setup'
   const login = mode === 'login'
   const title = login ? 'Sign in' : setup ? 'Create administrator' : 'Join Allat'
@@ -453,7 +470,7 @@ function authDialog(mode) {
   const fields = formField('Username', 'username', 'required minlength="3" maxlength="32" autocomplete="username"') +
     formField('Password', 'password', `required type="password" ${login ? '' : 'minlength="8"'} maxlength="200" autocomplete="${login ? 'current' : 'new'}-password"`) +
     (login ? '' : formField(setup ? 'Setup code' : 'Invite code', 'code', 'required maxlength="200" autocomplete="off" spellcheck="false"'))
-  const switchButton = login ? '<button class="text-btn" type="button" data-action="register">Have an invite?</button>' :
+  const switchButton = login ? (state.registrationOpen ? '<button class="text-btn" type="button" data-action="register">Have an invite?</button>' : '') :
     '<button class="text-btn" type="button" data-action="login">Already have an account?</button>'
   const adminButton = !setup && state.setupRequired ? '<button class="text-btn" type="button" data-action="setup">First-time admin setup</button>' : ''
   openDialog(title, description, formMarkup(mode, fields, login ? title : 'Create account') +
@@ -539,13 +556,14 @@ function confirmation(kind, id) {
   const details = {
     'revoke-key': ['Revoke API key?', 'Requests using this key will immediately lose access.', 'Revoke key'],
     'revoke-invite': ['Revoke invitation?', 'This invite code will stop working immediately.', 'Revoke invite'],
+    'revoke-promo': ['Revoke promo code?', 'Members can no longer redeem this code. Previously added credits stay in their balances.', 'Revoke promo code'],
     'remove-provider': ['Remove provider?', 'This provider’s models will be removed from the catalog and stop routing.', 'Remove provider']
   }
   const [title, description, submit] = details[kind]
   openDialog(title, description, formMarkup(kind, `<input type="hidden" name="id" value="${e(id)}">`, submit))
 }
 
-const removalPaths = { 'revoke-key': 'keys', 'revoke-invite': 'invites', 'remove-provider': 'providers' }
+const removalPaths = { 'revoke-key': 'keys', 'revoke-invite': 'invites', 'revoke-promo': 'promos', 'remove-provider': 'providers' }
 
 dialog.addEventListener('submit', async event => {
   event.preventDefault()
@@ -586,6 +604,17 @@ dialog.addEventListener('submit', async event => {
       const result = await api('topups', 'POST', body)
       paymentDialog(result.topup)
       return await load()
+    }
+    if (operation === 'create-promo') {
+      const { secret } = await api('promos', 'POST', body)
+      openDialog('Promo code created', 'Copy this code to share it with members.',
+        `<div class="code-line"><code>${e(secret)}</code>${iconButton('Copy promo code', 'copy', 'copy', `data-value="${e(secret)}"`)}</div>
+        <div class="dialog-footer">${button('Done', 'close', { type: 'primary' })}</div>`)
+      return await load()
+    }
+    if (operation === 'redeem-promo') {
+      const { amount } = await api('promos/redeem', 'POST', body)
+      flash(`Added ${credits(amount)} credits`)
     }
     if (Object.hasOwn(removalPaths, operation)) {
       await api(removalPaths[operation] + '/' + body.id, 'DELETE')
@@ -659,6 +688,25 @@ document.addEventListener('click', async event => {
       document.querySelector(`[data-action="sort"][data-value="${value}"]`)?.focus()
     }
     if (Object.hasOwn(removalPaths, action)) confirmation(action, id)
+    if (action === 'toggle-registration') {
+      target.disabled = true
+      try {
+        const { registrationOpen } = await api('invite-registration', 'PATCH', { open: !state.registrationOpen })
+        state.registrationOpen = registrationOpen
+        flash(registrationOpen ? 'Invite registration opened' : 'Invite registration closed')
+        await load()
+      } finally { target.disabled = false }
+    }
+    if (action === 'create-promo') {
+      openDialog('Create a promo code', 'Each member can redeem the code once, up to the total redemption limit.',
+        formMarkup(action, formField('Promo name', 'label', 'required maxlength="80"') +
+          formField('Credits per redemption', 'amount', 'required inputmode="decimal" placeholder="5.00"') +
+          formField('Total redemptions', 'maxUses', 'required type="number" min="1" max="10000" value="1"'), 'Create promo code'))
+    }
+    if (action === 'redeem-promo') {
+      openDialog('Redeem a promo code', 'Credits are added to your Allat balance.',
+        formMarkup(action, formField('Promo code', 'code', 'required maxlength="100" autocomplete="off" spellcheck="false"'), 'Redeem'))
+    }
     if (action === 'create-key' || action === 'create-invite') {
       const key = action === 'create-key'
       openDialog(key ? 'Create an API key' : 'Create an invitation',

@@ -14,6 +14,12 @@ npm start
 3. Open **Invitations** and create a code. Share it with the intended member. The code can be used once within seven days. Members can register on the website with a username, password and invite code.
 4. Open **API keys** to create a personal Allat key. Copy it when it appears.
 
+## Invite registration and promo codes
+
+Administrators can open or close invite registration under **Invitations**. Closing it pauses new sign-ups while existing members can still sign in. Unused invite codes keep their original expiry dates.
+
+Use **Invitations → Create promo code** to set the credits per redemption and the total redemption limit. Members enter the code under **Balance → Redeem promo code**. Each account can redeem a given code once. Administrators can revoke a code to prevent future redemptions.
+
 ## Catalog and routing
 
 Allat imports a provider's `GET /models` catalog when you connect it, edit it or select **Sync models**. The homepage shows the active model catalog publicly. Members still need an Allat key to make inference requests. The catalog detects model companies from IDs, names and ownership metadata.

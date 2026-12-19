@@ -11,7 +11,7 @@ import { detectModelCompany, fields, normalizeModel } from './catalog.js'
 import { openDatabase } from './database.js'
 import { StreamSpeed } from './stream-speed.js'
 import { HttpError } from './http-error.js'
-import { captureFunds, creditUnits, holdFunds } from './wallet.js'
+import { addEntry, captureFunds, creditUnits, holdFunds } from './wallet.js'
 import { meteredRates, prepareMeteredRequest, tokenCharge, tokenUsage } from './token-billing.js'
 import { laveWebhook, topup, walletPage } from './lave-pay.js'
 
@@ -53,6 +53,8 @@ const day = 86400_000
 const encryptionKey = providerEncryptionKey()
 const db = openDatabase({ dataDir, connectionString: databaseUrl, vercel })
 const hasAdmin = async (connection = db) => Boolean(await connection.get("SELECT 1 FROM users WHERE role = 'admin'"))
+const registrationOpen = async (connection = db) =>
+  (await connection.get("SELECT value FROM workspace_settings WHERE name = 'invite_registration'"))?.value !== 0
 const token = (prefix, bytes = 24) => prefix + randomBytes(bytes).toString('base64url')
 const digest = value => createHash('sha256').update(value).digest('hex')
 const derive = promisify(scrypt)
@@ -629,7 +631,9 @@ async function dashboard(req, res, path) {
   }
 
   const user = await member(req)
-  if (method === 'GET' && path === '/session') return json(res, 200, { user, setupRequired: !user && !await hasAdmin() })
+  if (method === 'GET' && path === '/session') return json(res, 200, {
+    user, setupRequired: !user && !await hasAdmin(), registrationOpen: await registrationOpen()
+  })
 
   if (method === 'POST' && ['/setup', '/register', '/login'].includes(path)) {
     const clientIp = (vercel && req.headers['x-vercel-forwarded-for']) || req.socket.remoteAddress
@@ -652,6 +656,7 @@ async function dashboard(req, res, path) {
         if (!bootstrapToken) throw new HttpError(503, 'Set ADMIN_SETUP_TOKEN on the server before claiming the workspace.')
         if (!same(bootstrapToken, code)) throw new HttpError(403, 'Setup code is incorrect.')
       } else {
+        if (!await registrationOpen(connection)) throw new HttpError(403, 'Invite registration is currently closed.')
         invite = await connection.get('SELECT id FROM invites WHERE hash = ? AND expires > ? AND redeemed_by IS NULL AND revoked IS NULL', digest(code), Date.now())
         if (!invite) throw new HttpError(403, 'This invite is invalid, expired or already used.')
       }
@@ -672,6 +677,23 @@ async function dashboard(req, res, path) {
   }
   if (!user) throw new HttpError(401, 'Sign in to access the workspace.')
   if (path === '/wallet' && method === 'GET') return json(res, 200, await walletPage(db, user.id))
+  if (path === '/promos/redeem' && method === 'POST') {
+    await limit('promo-redeem:' + user.id, 10)
+    const code = inputText((await parseJson(req, 8192)).code, 'Promo code', 100)
+    const amount = await db.transaction('wallet:' + user.id, async connection => {
+      const promo = await connection.get('SELECT id, amount FROM promo_codes WHERE hash = ?', digest(code))
+      if (!promo) throw new HttpError(404, 'Promo code not found.')
+      if (!await connection.run('INSERT INTO promo_redemptions VALUES (?, ?) ON CONFLICT DO NOTHING', promo.id, user.id)) {
+        throw new HttpError(409, 'You already redeemed this promo code.')
+      }
+      if (!await connection.run('UPDATE promo_codes SET uses = uses + 1 WHERE id = ? AND revoked = 0 AND uses < max_uses', promo.id)) {
+        throw new HttpError(409, 'This promo code is no longer available.')
+      }
+      await addEntry(connection, 'promo:' + promo.id + ':' + user.id, user.id, promo.amount, 'Promo code redeemed')
+      return promo.amount
+    })
+    return json(res, 200, { amount })
+  }
   if (path === '/topups' && method === 'POST') {
     await limit('topup:' + user.id, 8)
     const body = await parseJson(req, 8192)
@@ -711,7 +733,34 @@ async function dashboard(req, res, path) {
   if (path === '/invites' && method === 'GET') {
     const invites = await db.all(`SELECT invites.id, label, hint, invites.created, expires, revoked, username AS redeemed_by
       FROM invites LEFT JOIN users ON users.id = invites.redeemed_by ORDER BY invites.created DESC`)
-    return json(res, 200, { invites })
+    const promos = await db.all('SELECT id, hint, label, amount, uses, max_uses, revoked FROM promo_codes ORDER BY created DESC')
+    return json(res, 200, { invites, promos, registrationOpen: await registrationOpen() })
+  }
+  if (path === '/invite-registration' && method === 'PATCH') {
+    const { open } = await parseJson(req, 8192)
+    if (typeof open !== 'boolean') throw new HttpError(400, 'Specify whether invite registration is open.')
+    await db.transaction('accounts', connection => connection.run(`INSERT INTO workspace_settings VALUES ('invite_registration', ?)
+      ON CONFLICT (name) DO UPDATE SET value = excluded.value`, Number(open)))
+    return json(res, 200, { registrationOpen: open })
+  }
+  if (path === '/promos' && method === 'POST') {
+    const body = await parseJson(req, 8192)
+    const label = inputText(body.label, 'Promo name', 80)
+    const amount = creditUnits(body.amount)
+    const maxUses = Number(body.maxUses)
+    if (!amount || amount > 5_000_000_000) throw new HttpError(400, 'Enter between 0.000001 and 5,000 credits.')
+    if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 10000) throw new HttpError(400, 'Enter a redemption limit between 1 and 10,000.')
+    const secret = token('promo_', 18)
+    await db.run('INSERT INTO promo_codes (id, hash, hint, label, amount, max_uses, created) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      randomUUID(), digest(secret), secret.slice(0, 12), label, amount, maxUses, Date.now())
+    return json(res, 201, { secret })
+  }
+  const promoId = path.match(/^\/promos\/([\w-]+)$/)?.[1]
+  if (promoId && method === 'DELETE') {
+    if (!await db.run('UPDATE promo_codes SET revoked = 1 WHERE id = ? AND revoked = 0', promoId)) {
+      throw new HttpError(404, 'Active promo code not found.')
+    }
+    return json(res, 200, {})
   }
   if (path === '/invites' && method === 'POST') {
     const label = inputText((await parseJson(req, 8192)).label, 'Invite name', 80)

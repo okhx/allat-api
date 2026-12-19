@@ -82,6 +82,28 @@ function openSQLite(dataDir) {
       model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
       attempted INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS workspace_settings (
+      name TEXT PRIMARY KEY,
+      value INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS promo_codes (
+      id TEXT PRIMARY KEY,
+      hash TEXT NOT NULL UNIQUE,
+      hint TEXT NOT NULL,
+      label TEXT NOT NULL,
+      amount INTEGER NOT NULL CHECK (amount > 0),
+      max_uses INTEGER NOT NULL CHECK (max_uses > 0),
+      uses INTEGER NOT NULL DEFAULT 0 CHECK (uses >= 0 AND uses <= max_uses),
+      revoked INTEGER NOT NULL DEFAULT 0,
+      created INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS promo_redemptions (
+      promo_id TEXT NOT NULL REFERENCES promo_codes(id),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      PRIMARY KEY (promo_id, user_id)
+    );
   `)
 
   const queries = {

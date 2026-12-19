@@ -1,5 +1,8 @@
 import express from 'express'
 import { fileURLToPath } from 'node:url'
+import { Readable, Writable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { StreamSpeed } from '../stream-speed.js'
 
 const app = express()
 const port = Number(process.env.TESTER_PORT || 3031)
@@ -7,6 +10,8 @@ const origin = 'http://127.0.0.1:' + port
 const allowedHosts = new Set(['127.0.0.1:' + port, 'localhost:' + port])
 const actions = {
   models: ['/models'],
+  ping: ['/chat/completions', model => ({ model, messages: [{ role: 'user', content: 'Count from one to ten in words.' }],
+    max_completion_tokens: 64, stream: true, stream_options: { include_usage: true } })],
   chat: ['/chat/completions', model => ({ model, messages: [{ role: 'user', content: 'Reply with OK.' }], max_completion_tokens: 32 })],
   responses: ['/responses', model => ({ model, input: 'Reply with OK.', max_output_tokens: 32 })],
   embeddings: ['/embeddings', model => ({ model, input: 'API connection test' })]
@@ -42,11 +47,11 @@ app.post('/test', express.json({ limit: '16kb' }), async (req, res) => {
   try {
     const send = body => fetch(base.href.replace(/\/+$/, '') + path, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(20_000),
-      headers: { Authorization: 'Bearer ' + key, Accept: 'application/json', 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Bearer ' + key, Accept: action === 'ping' ? 'text/event-stream' : 'application/json', 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined
     })
     let response = await send(payload?.(model))
-    if (action === 'chat' && response.status === 400) {
+    if (['chat', 'ping'].includes(action) && response.status === 400) {
       const first = await response.json().catch(() => null)
       if (/max_completion_tokens/i.test(first?.error?.message || '') && /unsupported|unknown|unrecognized|extra|unexpected|not support/i.test(first.error.message)) {
         const { max_completion_tokens: size, ...body } = payload(model)
@@ -54,6 +59,22 @@ app.post('/test', express.json({ limit: '16kb' }), async (req, res) => {
       } else {
         return res.json({ status: response.status, error: first?.error?.message || 'The provider rejected the request.' })
       }
+    }
+    if (action === 'ping' && response.ok) {
+      if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+        await response.body?.cancel()
+        return res.json({ status: response.status, error: 'This model did not return a streaming chat response.' })
+      }
+      const speed = new StreamSpeed()
+      let size = 0
+      const sink = new Writable({ write(chunk, _encoding, done) {
+        size += chunk.length
+        done(size > 4 * 1024 * 1024 ? new Error('Ping response exceeded 4 MB') : undefined)
+      } })
+      await pipeline(Readable.fromWeb(response.body), speed, sink)
+      if (speed.firstOutputAt == null) return res.json({ status: response.status, error: 'The stream returned no model output.' })
+      return res.json({ status: response.status, elapsed: Math.round(performance.now() - start),
+        firstOutput: Math.round(speed.firstOutputAt - start), tps: speed.tokensPerSecond })
     }
     const chunks = []
     let length = 0

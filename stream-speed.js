@@ -23,6 +23,7 @@ export class StreamSpeed extends Transform {
   #usage = null
 
   get tokensPerSecond() { return this.#sample }
+  get firstOutputAt() { return this.#first }
   get usage() { return this.#usage }
 
   _transform(chunk, _encoding, done) {
