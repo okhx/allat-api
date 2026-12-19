@@ -17,6 +17,8 @@ const icons = {
   logOut: '<path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m-1-8h12m-4-4 4 4-4 4"/>',
   refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.2 7a7 7 0 0 1 11.5-1L20 9M4 15l2.3 3A7 7 0 0 0 18 17"/>',
   edit: '<path d="m14 5 5 5m-14 9 1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L10 18l-5 1Z"/>',
+  eye: '<path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>',
+  eyeOff: '<path d="m3 3 18 18M9.4 6.4A11 11 0 0 1 12 6c6.4 0 10 6 10 6a14 14 0 0 1-3 3.3M6.5 7.6A14 14 0 0 0 2 12s3.6 6 10 6c1.4 0 2.7-.3 3.9-.8"/>',
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13m-8 4v5m4-5v5"/>',
   sort: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
   up: '<path d="m8 14 4-4 4 4"/>',
@@ -38,9 +40,9 @@ const logos = {
   OpenAI: 'openai', Anthropic: 'claude-color', DeepSeek: 'deepseek-color', Google: 'gemini-color',
   Meta: 'meta-color', Mistral: 'mistral-color', Qwen: 'qwen-color', xAI: 'xai',
   Cohere: 'cohere-color', Perplexity: 'perplexity-color', Microsoft: 'microsoft-color', NVIDIA: 'nvidia-color',
-  Amazon: 'amazon', 'Z.ai': 'chatglm-color'
+  Amazon: 'amazon', 'Z.ai': 'chatglm-color', 'Moonshot AI': 'kimi-color'
 }
-const companyLogos = { Google: 'google-color', 'Z.ai': 'zai' }
+const companyLogos = { Google: 'google-color', 'Z.ai': 'zai', 'Moonshot AI': 'moonshot' }
 
 const columns = [
   ['inputPrice', 'Input / 1M', 'Input price in USD per million tokens'],
@@ -180,7 +182,7 @@ function modelRows() {
   }
   return list.map(model => `<tr>
     ${admin ? `<td class="selection-cell"><input type="checkbox" data-select-model="${e(model.key)}" aria-label="Select ${e(model.name)}" ${state.selected.has(model.key) ? 'checked' : ''}></td>` : ''}
-    <td><div class="model-cell">${brand(model.company)}<div><div class="model-title">${e(model.name)}</div><div class="model-id" title="${e(model.id)}">${e(model.id)}</div></div></div></td>
+    <td><div class="model-cell">${brand(model.company)}<div><div class="model-title">${e(model.name)}${admin && model.hidden ? ' <span class="pill">Hidden</span>' : ''}</div><div class="model-id" title="${e(model.id)}">${e(model.id)}</div></div></div></td>
     <td class="company"><span class="company-label">${logoImg(model.company, true)}${e(model.company)}</span></td>
     <td>${model.access === 'free' ? '<span class="pill live">Free</span>' : model.access === 'paid' ?
       `<span class="pill" title="Credits per request">${credits(model.requestPrice)} / request</span>` : model.access === 'metered' ?
@@ -193,6 +195,7 @@ function modelRows() {
       ${iconButton('Copy model ID', 'copy', 'copy', `data-value="${e(model.id)}"`)}
       ${admin ? iconButton('Probe model speed', 'probe-model', 'refresh', `data-id="${e(model.key)}"`) : ''}
       ${admin ? iconButton('Edit model metadata', 'edit-model', 'edit', `data-id="${e(model.key)}"`) : ''}
+      ${admin ? iconButton(model.hidden ? 'Show model in catalog' : 'Hide model from catalog', 'toggle-model-visibility', model.hidden ? 'eye' : 'eyeOff', `data-id="${e(model.key)}"`) : ''}
     </div></td>
   </tr>`).join('')
 }
@@ -666,6 +669,18 @@ document.addEventListener('click', async event => {
     if (action === 'connect-runner') providerDialog(null, true)
     if (action === 'edit-provider') providerDialog(state.providers.find(provider => provider.id === id))
     if (action === 'edit-model') modelDialog(state.models.find(model => model.key === id))
+    if (action === 'toggle-model-visibility') {
+      const model = state.models.find(model => model.key === id)
+      if (!model) return
+      target.disabled = true
+      try {
+        const { hidden } = await api('model-visibility', 'PATCH', { id, hidden: !model.hidden })
+        flash(hidden ? 'Model hidden from catalog' : 'Model visible in catalog')
+        await load()
+      } finally {
+        target.disabled = false
+      }
+    }
     if (action === 'create-topup') {
       const methods = state.wallet?.paymentMethods || []
       const options = methods.map(method => `<option value="${e(method.id)}">${e(method.asset)} · ${e(method.network)}</option>`).join('')

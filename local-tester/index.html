@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local model tester</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fbf8fa;color:#2d1c29;font:16px system-ui,sans-serif}main{max-width:680px;margin:8vh auto;padding:24px}h1{margin:0}p{color:#675461;line-height:1.5}form,section{display:grid;gap:14px;background:#fff;border:1px solid #e9dce5;border-radius:16px;padding:20px;margin-top:20px}label{display:grid;gap:7px;font-weight:600}input,select,button{min-width:0;width:100%;height:45px;border:1px solid #d9cbd4;border-radius:8px;padding:0 12px;background:#fff;color:inherit;font:inherit}button{background:#a02761;color:#fff;border:0;font-weight:700;cursor:pointer}button:disabled{opacity:.55}.test{background:#d4f3eb;color:#135948}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:330px;overflow:auto;margin:0;background:#f7f1f5;padding:14px;border-radius:8px}[hidden]{display:none}
+</style>
+<main>
+<h1>Local model tester</h1>
+<p>Check an OpenAI-compatible endpoint. The key stays in this form and is sent to the endpoint you enter.</p>
+<form autocomplete="off">
+<label>API base URL<input name="url" type="url" required placeholder="https://api.example.com/v1"></label>
+<label>API key<input name="key" type="password" required placeholder="Bearer token" spellcheck="false"></label>
+<button id="fetch">Fetch models</button>
+</form>
+<section id="models" hidden>
+<label>Model<select id="model"></select></label>
+<label>Test endpoint<select id="endpoint"><option value="chat">Chat completions</option><option value="responses">Responses</option><option value="embeddings">Embeddings</option></select></label>
+<button type="button" class="test" id="run">Test selected model</button>
+</section>
+<p id="status" role="status"></p>
+<pre id="result" hidden></pre>
+</main>
+<script>
+const form = document.querySelector('form')
+const models = document.querySelector('#models')
+const model = document.querySelector('#model')
+const endpoint = document.querySelector('#endpoint')
+const status = document.querySelector('#status')
+const result = document.querySelector('#result')
+const buttons = [...document.querySelectorAll('button')]
+let tested = null
+
+form.addEventListener('input', () => {
+  tested = null
+  models.hidden = true
+  result.hidden = true
+  status.textContent = ''
+})
+form.addEventListener('submit', event => {
+  event.preventDefault()
+  run('models')
+})
+document.querySelector('#run').addEventListener('click', () => run(endpoint.value))
+
+async function run(action) {
+  if (!form.reportValidity()) return
+  const fields = Object.fromEntries(new FormData(form))
+  const selection = model.value
+  buttons.forEach(button => button.disabled = true)
+  if (action === 'models') {
+    tested = null
+    models.hidden = true
+  }
+  result.hidden = true
+  status.textContent = action === 'models' ? 'Fetching models…' : 'Sending a test request…'
+  try {
+    const response = await fetch('/test', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...fields, action, model: selection })
+    })
+    const data = await response.json()
+    if (fields.url !== form.elements.url.value || fields.key !== form.elements.key.value) return
+    if (data.error || !response.ok) throw new Error((data.status ? 'HTTP ' + data.status + ' · ' : '') + (data.error || 'Request failed.'))
+    if (action === 'models') {
+      for (const id of data.models) {
+        if (typeof id !== 'string') throw new Error('Invalid model list.')
+      }
+      model.replaceChildren(...data.models.map(id => new Option(id, id)))
+      tested = fields.url
+      models.hidden = data.models.length === 0
+      status.textContent = 'HTTP ' + data.status + ' · ' + data.models.length + ' models · ' + data.elapsed + ' ms'
+    } else if (tested === fields.url) {
+      status.textContent = 'HTTP ' + data.status + ' · Model responded · ' + data.elapsed + ' ms'
+      result.textContent = JSON.stringify(data.data, null, 2).split(fields.key).join('[redacted]')
+      result.hidden = false
+    }
+  } catch (error) {
+    status.textContent = error.message.split(fields.key).join('[redacted]')
+  } finally {
+    buttons.forEach(button => button.disabled = false)
+  }
+}
+</script>
+</html>

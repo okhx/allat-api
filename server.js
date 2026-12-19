@@ -299,7 +299,8 @@ async function liveModels({ admin = false, publicCatalog = false, id } = {}) {
       ...(!publicCatalog ? { provider: row.provider } : {}),
       ...(admin ? { key: row.id, alias: row.public_id, providerModelId: row.upstream_id, upstream, overrides } : {})
     }
-  }).sort((a, b) => a.company.localeCompare(b.company) || a.name.localeCompare(b.name))
+  }).filter(model => admin || id !== undefined || model.hidden !== true)
+    .sort((a, b) => a.company.localeCompare(b.company) || a.name.localeCompare(b.name))
 }
 
 const apiKeyFor = req => req.headers.authorization?.match(/^Bearer (allat_[\w-]+)$/i)?.[1]
@@ -550,6 +551,7 @@ async function updateModel(id, body) {
     const current = await connection.get('SELECT metadata, overrides FROM models WHERE id = ? AND active = 1', id)
     if (!current) throw new HttpError(404, 'Model not found.')
     const saved = JSON.parse(current.overrides)
+    if (saved.hidden === true) overrides.hidden = true
     for (const field of [...fields, 'name']) {
       if (!Object.hasOwn(body, field) && Object.hasOwn(saved, field)) overrides[field] = saved[field]
     }
@@ -789,6 +791,20 @@ async function dashboard(req, res, path) {
 
   if (path === '/models' && method === 'PATCH') {
     return json(res, 200, { count: await bulkUpdateModels(await parseJson(req, 2 * 1024 * 1024)) })
+  }
+  if (path === '/model-visibility' && method === 'PATCH') {
+    const body = await parseJson(req, 8192)
+    const id = inputText(body.id, 'Model ID', 320)
+    if (typeof body.hidden !== 'boolean') throw new HttpError(400, 'Specify whether to hide this model.')
+    await db.transaction('catalog', async connection => {
+      const model = await connection.get('SELECT overrides FROM models WHERE id = ? AND active = 1', id)
+      if (!model) throw new HttpError(404, 'Model not found.')
+      const overrides = JSON.parse(model.overrides)
+      if (body.hidden) overrides.hidden = true
+      else delete overrides.hidden
+      await connection.run('UPDATE models SET overrides = ? WHERE id = ?', JSON.stringify(overrides), id)
+    })
+    return json(res, 200, { hidden: body.hidden })
   }
   if (path === '/probe' && method === 'POST') {
     await limit('probe:' + user.id, 8)

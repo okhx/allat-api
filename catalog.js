@@ -32,6 +32,8 @@ const perMillion = value => {
 }
 
 export function detectModelCompany(id, name, owner) {
+  const moonshot = /^(?:kimi|moonshot(?:[ _-]?ai)?)(?=$|[\d\s:/._-])/i
+  if ([...id.split('/'), name].some(value => typeof value === 'string' && moonshot.test(value))) return 'Moonshot AI'
   const signals = [id, ...id.split('/').reverse(), name, owner]
   return signals.map(value => brands.find(([, pattern]) => typeof value === 'string' && pattern.test(value))?.[0]).find(Boolean)
 }
