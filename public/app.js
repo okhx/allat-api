@@ -54,7 +54,7 @@ const pages = {
 }
 const state = {
   user: null, setupRequired: false, sessionKnown: false, models: [], keys: [], providers: [], invites: [],
-  company: '', search: '', sort: '', direction: 1, error: '', pending: false, bootError: ''
+  company: '', search: '', sort: '', direction: 1, error: '', pending: false, bootError: '', selected: new Set()
 }
 let loadVersion = 0
 let toastTimer
@@ -127,6 +127,7 @@ function brand(company) {
 
 const numberFormat = new Intl.NumberFormat('en-US')
 const priceFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })
+const speedFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
 function displayMetric(value, price) {
   if (value == null) return '<span class="subtle" title="Unavailable">—</span>'
   if (price) return '<span class="price">$' + (value > 0 && value < 0.000001 ? value.toPrecision(2) : priceFormat.format(value)) + '</span>'
@@ -152,21 +153,27 @@ function filteredModels() {
 
 function modelRows() {
   const list = filteredModels()
-  if (state.bootError || state.error || state.pending) return `<tr><td class="empty" colspan="8">${e(state.bootError || state.error || 'Loading models…')}</td></tr>`
+  const admin = state.user?.role === 'admin'
+  const span = admin ? 10 : 9
+  if (state.bootError || state.error || state.pending || !state.sessionKnown) return `<tr><td class="empty" colspan="${span}">${e(state.bootError || state.error || 'Loading models…')}</td></tr>`
   if (!list.length) {
     const hasModels = state.models.length
-    return `<tr><td class="empty" colspan="8"><h3>${hasModels ? 'No matching models' : 'No live models yet'}</h3>
+    return `<tr><td class="empty" colspan="${span}"><h3>${hasModels ? 'No matching models' : 'No live models yet'}</h3>
       ${hasModels ? 'Try a different search or company.' : 'Models appear here when an administrator connects a provider.'}
       ${!hasModels && state.user?.role === 'admin' ? '<br><a class="btn primary" href="#providers">Manage providers</a>' : ''}
     </td></tr>`
   }
   return list.map(model => `<tr>
+    ${admin ? `<td class="selection-cell"><input type="checkbox" data-select-model="${e(model.key)}" aria-label="Select ${e(model.name)}" ${state.selected.has(model.key) ? 'checked' : ''}></td>` : ''}
     <td><div class="model-cell">${brand(model.company)}<div><div class="model-title">${e(model.name)}</div><div class="model-id" title="${e(model.id)}">${e(model.id)}</div></div></div></td>
     <td class="company"><span class="company-label">${logoImg(model.company, true)}${e(model.company)}</span></td>
     ${columns.map(([field], index) => `<td class="metric">${displayMetric(model[field], index < 2)}</td>`).join('')}
+    <td class="metric" title="${model.tpsSamples ? 'Measured across ' + numberFormat.format(model.tpsSamples) + ' streams with usage data' : 'Waiting for a stream with usage data'}">
+      ${model.tps == null ? '<span class="subtle">—</span>' : '<span class="measured-speed">' + speedFormat.format(model.tps) + '</span>'}
+    </td>
     <td><div class="row-actions">
       ${iconButton('Copy model ID', 'copy', 'copy', `data-value="${e(model.id)}"`)}
-      ${state.user?.role === 'admin' ? iconButton('Edit model metadata', 'edit-model', 'edit', `data-id="${e(model.id)}"`) : ''}
+      ${admin ? iconButton('Edit model metadata', 'edit-model', 'edit', `data-id="${e(model.key)}"`) : ''}
     </div></td>
   </tr>`).join('')
 }
@@ -183,16 +190,16 @@ function sortHeader(field, label, title = label) {
 }
 
 function modelPage() {
+  const admin = state.user?.role === 'admin'
   const hero = `<section class="hero" aria-labelledby="hero-title">
     <canvas id="orbit" aria-hidden="true"></canvas>
     <div class="hero-copy">
       <div class="eyebrow">${icon('spark')} ALLAT AI GATEWAY</div>
       <h1 id="hero-title">Many models. One API.</h1>
-      <p>${state.user ? 'Explore and connect to AI models through a single endpoint.' : 'Sign in to browse available models and create an API key.'}</p>
+      <p>Browse the live catalog. Use one API key to call any connected model.</p>
       <a class="btn" href="#docs">${icon('terminal')} API quickstart ${icon('arrow')}</a>
     </div>
   </section>`
-  if (!state.user) return hero + (state.bootError ? `<p class="section page-error" role="alert">${e(state.bootError)}</p>` : '')
   const companies = [...new Set(state.models.map(model => model.company))]
   return hero + `
   <section class="section" aria-labelledby="catalog-title">
@@ -205,14 +212,19 @@ function modelPage() {
       </div>
       <label class="search">${icon('search')}<input type="search" id="search" aria-label="Search models" placeholder="Search models…" value="${e(state.search)}"><kbd aria-hidden="true">/</kbd></label>
     </div>
+    ${admin ? `<div class="bulk-toolbar" id="bulk-toolbar" hidden>
+      <span id="selection-count" aria-live="polite"></span>
+      <div class="actions">${button('Clear selection', 'clear-selection', { type: 'quiet' })}${button('Edit selected', 'edit-selected', { type: 'primary', glyph: 'edit' })}</div>
+    </div>` : ''}
     <div class="table-card">
       <div class="scroll-table">
         <table class="catalog-table" aria-label="AI models"><thead><tr>
+          ${admin ? '<th class="selection-cell" scope="col"><input type="checkbox" id="select-visible" aria-label="Select all filtered models"></th>' : ''}
           ${sortHeader('name', 'Model')}${sortHeader('company', 'Company')}
-          ${columns.map(column => sortHeader(...column)).join('')}<th scope="col" aria-label="Actions"></th>
+          ${columns.map(column => sortHeader(...column)).join('')}${sortHeader('tps', 'TPS', 'Measured output tokens per second')}<th scope="col" aria-label="Actions"></th>
         </tr></thead><tbody id="model-rows">${modelRows()}</tbody></table>
       </div>
-      <div class="table-foot"><span id="model-count" aria-live="polite">${modelCount()}</span><span>USD per 1M tokens · — means unavailable</span></div>
+      <div class="table-foot"><span id="model-count" aria-live="polite">${modelCount()}</span><span>USD per 1M tokens · TPS = output tokens per second</span></div>
     </div>
     <footer class="site-foot"><span>Catalog data comes from connected providers.</span><a href="#docs">API reference</a></footer>
   </section>`
@@ -268,7 +280,7 @@ function providerPage() {
     </div></td>
   </tr>`).join('')
   return heading('Providers', 'Connect upstream APIs and sync their model catalogs.',
-    button('Add provider', 'add-provider', { type: 'primary', glyph: 'plus' })) + (errorOrLoading() || (rows ?
+    `<div class="actions provider-actions">${button('Connect runner', 'connect-runner', { glyph: 'server' })}${button('Add provider', 'add-provider', { type: 'primary', glyph: 'plus' })}</div>`) + (errorOrLoading() || (rows ?
     table('Providers', ['Provider', 'Base URL', 'Models', 'Last sync', 'Actions'], rows) :
     '<section class="panel empty"><h3>No providers connected</h3><p>Add an OpenAI-compatible base URL and API key to import its models.</p></section>'))
 }
@@ -312,7 +324,8 @@ function docsPage() {
       <dt>POST /v1/responses</dt><dd>Create a response.</dd>
       <dt>POST /v1/embeddings</dt><dd>Generate embeddings.</dd>
       <dt>POST /v1/completions</dt><dd>Create a text completion.</dd>
-    </dl><p>Inference endpoint and streaming support depend on the upstream model and provider.</p></section>`
+    </dl><p>Inference endpoint and streaming support depend on the upstream model and provider.</p></section>
+    <section class="panel"><h2>Streaming speed</h2><p>Allat measures output tokens per second from completed streams that report usage. For compatible chat providers, send <code>stream: true</code> and <code>stream_options: { "include_usage": true }</code>.</p></section>`
 }
 
 const views = { models: modelPage, keys: keysPage, docs: docsPage, providers: providerPage, invites: invitesPage }
@@ -331,21 +344,26 @@ function render() {
     orbitObserver = new ResizeObserver(() => drawOrbit(canvas))
     orbitObserver.observe(canvas)
   }
+  updateSelection()
 }
 
 async function load() {
   const version = ++loadVersion
   const current = page()
   state.error = ''
-  const permitted = state.user && (['models', 'keys'].includes(current) || (state.user.role === 'admin' && ['providers', 'invites'].includes(current)))
+  const permitted = current === 'models' || (state.user && (current === 'keys' || (state.user.role === 'admin' && ['providers', 'invites'].includes(current))))
   state.pending = Boolean(permitted && (current !== renderedPage || !state[current].length))
   render()
   if (!permitted) return
   try {
-    const result = await api(current)
+    const result = await api(current === 'models' && !state.user ? 'catalog' : current)
     if (version !== loadVersion) return
     state[current] = result[current]
-    if (current === 'models' && !state.models.some(model => model.company === state.company)) state.company = ''
+    if (current === 'models') {
+      if (!state.models.some(model => model.company === state.company)) state.company = ''
+      const keys = new Set(state.models.map(model => model.key))
+      state.selected = new Set([...state.selected].filter(id => keys.has(id)))
+    }
   } catch (error) {
     if (version !== loadVersion) return
     state.error = error.message
@@ -396,23 +414,39 @@ function authDialog(mode) {
     `<div class="dialog-footer">${switchButton}${adminButton}</div>`)
 }
 
-function providerDialog(provider) {
-  const attributes = provider ? `data-id="${provider.id}"` : ''
-  const fields = (provider ? '' : formField('Provider name', 'name', 'required maxlength="64" placeholder="OpenRouter"')) +
-    formField('API base URL', 'url', `required type="url" maxlength="512" placeholder="https://openrouter.ai/api/v1" value="${e(provider?.url || '')}"`) +
-    formField(provider ? 'New API key (optional)' : 'Upstream API key', 'key', `${provider ? '' : 'required'} type="password" maxlength="4096" autocomplete="new-password"`)
-  openDialog(provider ? 'Edit provider' : 'Add a provider',
-    'Enter an OpenAI-compatible base URL. Allat fetches its /models endpoint when you save.',
-    formMarkup(provider ? 'edit-provider' : 'add-provider', fields + `<input type="hidden" name="id" value="${e(provider?.id || '')}" ${attributes}>`, provider ? 'Save and sync' : 'Connect and sync'))
+function providerDialog(provider, runner = false) {
+  const placeholder = runner ? 'https://runner.example.com/v1' : 'https://openrouter.ai/api/v1'
+  const fields = (provider ? '' : formField('Provider name', 'name', `required maxlength="64" placeholder="${runner ? 'Ollama or vLLM' : 'OpenRouter'}"`)) +
+    formField('API base URL', 'url', `required type="url" maxlength="512" placeholder="${placeholder}" value="${e(provider?.url || '')}"`) +
+    formField(provider ? 'New API key (optional)' : 'Upstream API key', 'key', `${provider || runner ? '' : 'required'} type="password" maxlength="4096" autocomplete="new-password"`)
+  openDialog(provider ? 'Edit provider' : runner ? 'Connect a self-hosted runner' : 'Add a provider',
+    runner ? 'Connect an Ollama or vLLM server you run. Enter the HTTPS /v1 URL and its API key. A local Allat server can also use a loopback runner when enabled.' :
+      'Enter an OpenAI-compatible base URL. Allat fetches its /models endpoint when you save.',
+    formMarkup(provider ? 'edit-provider' : 'add-provider', fields + `<input type="hidden" name="id" value="${e(provider?.id || '')}">`, provider ? 'Save and sync' : 'Connect and sync'))
+}
+
+function metricFields(model) {
+  return columns.map(([field, , label], index) => {
+    const example = ['0.25', '1.50', '1M', '128K', '32K'][index]
+    return formField(label, field, `type="text" ${index < 2 ? 'inputmode="decimal"' : 'spellcheck="false"'} maxlength="32"
+      value="${e(model?.overrides?.[field] ?? '')}" placeholder="${e(model?.upstream?.[field] ?? example)}"`)
+  }).join('')
 }
 
 function modelDialog(model) {
   if (!model) return
-  const fields = columns.map(([field, , label], index) => formField(label, field,
-    `type="number" min="${index < 2 ? 0 : 1}" step="${index < 2 ? 'any' : '1'}" value="${e(model.overrides?.[field] ?? '')}" placeholder="${e(model.upstream?.[field] ?? 'Unavailable')}"`
-  )).join('')
-  openDialog('Edit model metadata', `Set display values for ${e(model.name)}. Leave a field blank to use provider data.`,
-    formMarkup('edit-model', fields + `<input type="hidden" name="id" value="${e(model.id)}">`, 'Save values'))
+  const fields = formField('Public model ID', 'publicId', `maxlength="320" spellcheck="false" value="${e(model.alias ?? '')}" placeholder="${e(model.key)}"`) +
+    formField('Display name', 'name', `maxlength="160" value="${e(model.overrides?.name ?? '')}" placeholder="${e(model.upstream?.name ?? '')}"`) +
+    `<div class="metric-fields">${metricFields(model)}</div>`
+  openDialog('Edit model metadata',
+    `Provider model ID <code>${e(model.providerModelId)}</code>. Leave a field blank to use its default. Token limits accept values like <code>128K</code> or <code>1M</code>.`,
+    formMarkup('edit-model', fields + `<input type="hidden" name="id" value="${e(model.key)}">`, 'Save values'))
+}
+
+function bulkModelDialog() {
+  openDialog(`Edit ${numberFormat.format(state.selected.size)} selected models`,
+    'Fill in the values you want to change. Leave other fields blank. Token limits accept values like 128K and 1M.',
+    formMarkup('edit-selected', `<div class="metric-fields">${metricFields()}</div>`, 'Apply to selected'))
 }
 
 function showSecret(secret, type) {
@@ -447,6 +481,8 @@ dialog.addEventListener('submit', async event => {
     if (['login', 'register', 'setup'].includes(operation)) {
       const { user } = await api(operation, 'POST', body)
       state.user = user
+      state.models = []
+      state.selected.clear()
       state.setupRequired = false
       state.company = ''
       state.bootError = ''
@@ -470,9 +506,14 @@ dialog.addEventListener('submit', async event => {
       flash(`Synced ${count} ${count === 1 ? 'model' : 'models'}`)
     }
     if (operation === 'edit-model') {
-      const overrides = Object.fromEntries(columns.map(([field]) => [field, body[field] === '' ? null : Number(body[field])]))
-      await api('models/' + encodeURIComponent(body.id), 'PATCH', overrides)
+      const { id, ...overrides } = body
+      await api('models/' + encodeURIComponent(id), 'PATCH', overrides)
       flash('Model metadata saved')
+    }
+    if (operation === 'edit-selected') {
+      const { count } = await api('models', 'PATCH', { ids: [...state.selected], ...body })
+      state.selected.clear()
+      flash(`Updated ${count} ${count === 1 ? 'model' : 'models'}`)
     }
     dialog.close()
     await load()
@@ -493,6 +534,7 @@ document.addEventListener('click', async event => {
     if (action === 'logout') {
       await api('logout', 'POST')
       Object.assign(state, { user: null, models: [], keys: [], providers: [], invites: [], company: '', search: '' })
+      state.selected.clear()
       if (page() === 'models') await load()
       else location.hash = 'models'
       flash('Signed out')
@@ -534,8 +576,14 @@ document.addEventListener('click', async event => {
         formMarkup(action, formField(key ? 'Key name' : 'Invite name', 'label', `required maxlength="80" placeholder="${key ? 'My project' : 'e.g. Alex'}"`), key ? 'Create key' : 'Create invite'))
     }
     if (action === 'add-provider') providerDialog()
+    if (action === 'connect-runner') providerDialog(null, true)
     if (action === 'edit-provider') providerDialog(state.providers.find(provider => provider.id === id))
-    if (action === 'edit-model') modelDialog(state.models.find(model => model.id === id))
+    if (action === 'edit-model') modelDialog(state.models.find(model => model.key === id))
+    if (action === 'edit-selected' && state.selected.size) bulkModelDialog()
+    if (action === 'clear-selection') {
+      state.selected.clear()
+      updateModelRows()
+    }
     if (action === 'sync-provider') {
       target.disabled = true
       try {
@@ -554,7 +602,35 @@ document.addEventListener('click', async event => {
 function updateModelRows() {
   document.querySelector('#model-rows').innerHTML = modelRows()
   document.querySelector('#model-count').textContent = modelCount()
+  updateSelection()
 }
+
+function updateSelection() {
+  const all = document.querySelector('#select-visible')
+  if (!all) return
+  const visible = [...document.querySelectorAll('[data-select-model]')]
+  const selected = visible.filter(input => state.selected.has(input.dataset.selectModel)).length
+  all.disabled = !visible.length
+  all.checked = visible.length > 0 && selected === visible.length
+  all.indeterminate = selected > 0 && !all.checked
+  document.querySelector('#bulk-toolbar').hidden = !state.selected.size
+  document.querySelector('#selection-count').textContent = `${numberFormat.format(state.selected.size)} selected`
+}
+
+app.addEventListener('change', event => {
+  const { target } = event
+  if (target.id === 'select-visible') {
+    for (const input of document.querySelectorAll('[data-select-model]')) {
+      input.checked = target.checked
+      if (input.checked) state.selected.add(input.dataset.selectModel)
+      else state.selected.delete(input.dataset.selectModel)
+    }
+  } else if (target.dataset.selectModel) {
+    if (target.checked) state.selected.add(target.dataset.selectModel)
+    else state.selected.delete(target.dataset.selectModel)
+  } else return
+  updateSelection()
+})
 
 app.addEventListener('input', event => {
   if (event.target.id !== 'search') return
@@ -586,81 +662,140 @@ function drawOrbit(canvas) {
   const ctx = canvas.getContext('2d')
   ctx.scale(density, density)
   const compact = width < 660
-  const centerX = width * (compact ? .85 : .78)
-  const centerY = height * .51
+  const centerX = width * (compact ? .84 : .78)
+  const centerY = height * .52
+  const size = Math.min(height * .61, width * .27)
   const gradient = ctx.createLinearGradient(0, 0, width, height * .7)
-  gradient.addColorStop(0, '#34182c')
-  gradient.addColorStop(.43, '#4a1c39')
-  gradient.addColorStop(1, '#752b50')
+  gradient.addColorStop(0, '#30172c')
+  gradient.addColorStop(.46, '#46213f')
+  gradient.addColorStop(1, '#743051')
   ctx.fillStyle = gradient
   ctx.fillRect(0, 0, width, height)
-  const glow = ctx.createRadialGradient(centerX, centerY, 4, centerX, centerY, width * .39)
-  glow.addColorStop(0, 'rgba(186,68,118,.66)')
-  glow.addColorStop(.55, 'rgba(122,48,101,.26)')
-  glow.addColorStop(1, 'rgba(63,20,49,0)')
-  ctx.fillStyle = glow
+  const halo = ctx.createRadialGradient(centerX, centerY, 2, centerX, centerY, size * 1.9)
+  halo.addColorStop(0, 'rgba(213,96,154,.56)')
+  halo.addColorStop(.54, 'rgba(174,73,130,.19)')
+  halo.addColorStop(1, 'rgba(104,47,89,0)')
+  ctx.fillStyle = halo
   ctx.fillRect(0, 0, width, height)
-  ctx.strokeStyle = 'rgba(247,171,209,.125)'
-  ctx.lineWidth = 1
-  ctx.globalAlpha = compact ? .44 : 1
-  for (let x = Math.floor(width * .42 / 21) * 21; x < width; x += 21) {
-    for (let y = 12; y < height; y += 21) {
-      if ((x - width * .4) * .85 < (y % 63)) continue
-      ctx.beginPath()
-      ctx.arc(x, y, .8, 0, Math.PI * 2)
-      ctx.stroke()
-    }
+  ctx.globalAlpha = compact ? .47 : 1
+
+  function circle(x, y, radius) {
+    ctx.beginPath()
+    ctx.arc(x, y, radius, 0, Math.PI * 2)
   }
-  const size = Math.min(height * .59, width * .235)
+
+  for (let i = 0; i < 73; i++) {
+    const x = width * .44 + ((i * 67.73) % (width * .56))
+    const y = 8 + ((i * 39.97) % (height - 16))
+    ctx.fillStyle = i % 11 === 0 ? '#ceeeea' : i % 5 === 0 ? '#d88db2' : '#f7bae344'
+    circle(x, y, i % 11 === 0 ? 1.35 : .65)
+    ctx.fill()
+  }
+
   ctx.save()
   ctx.translate(centerX, centerY)
-  ctx.rotate(-.42)
-  for (let i = 0; i < 11; i++) {
-    const rx = size * (.69 + i * .098)
-    const ry = size * (.28 + i * .046)
-    const ring = ctx.createLinearGradient(-rx, -ry, rx, ry)
-    ring.addColorStop(0, i % 3 === 0 ? '#f6a9c6' : 'rgba(248,130,184,.16)')
-    ring.addColorStop(.51, 'rgba(245,146,193,.47)')
-    ring.addColorStop(.86, i % 3 === 0 ? '#a8ecda' : 'rgba(165,243,225,.42)')
-    ring.addColorStop(1, 'rgba(254,184,214,.62)')
-    ctx.strokeStyle = ring
-    ctx.lineWidth = i % 4 === 0 ? 1.15 : .65
+  ctx.rotate(-.36)
+  for (let i = 0; i < 6; i++) {
+    const rx = size * (.57 + i * .17)
+    const ry = size * (.24 + i * .08)
+    ctx.strokeStyle = i % 2 === 0 ? '#f0a8d052' : '#9debd550'
+    ctx.lineWidth = i === 5 ? 1 : .7
     ctx.beginPath()
     ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2)
     ctx.stroke()
   }
   ctx.restore()
 
-  const radius = size * .32
-  const sphere = ctx.createRadialGradient(centerX - radius * .36, centerY - radius * .53, 0, centerX, centerY, radius * 1.05)
-  sphere.addColorStop(0, '#fff0e4')
-  sphere.addColorStop(.28, '#f9aec4')
-  sphere.addColorStop(.61, '#c9558a')
-  sphere.addColorStop(.91, '#773451')
-  sphere.addColorStop(1, '#70cbbb')
-  ctx.shadowBlur = 29
-  ctx.shadowColor = '#dd75a7'
-  ctx.fillStyle = sphere
-  ctx.beginPath()
-  ctx.arc(centerX, centerY, radius, 0, 2 * Math.PI)
-  ctx.fill()
-  ctx.shadowBlur = 0
+  const satellites = [
+    [-1.13, -.41, .065, '#d4fff2', '#55a996'],
+    [-.96, .38, .090, '#ffe1eb', '#aa527f'],
+    [.89, -.48, .090, '#ffd7e6', '#bd5785'],
+    [1.08, .27, .067, '#c6fff6', '#479b9a']
+  ]
+  for (const [x, y, , light] of satellites) {
+    const sx = centerX + x * size
+    const sy = centerY + y * size
+    const trail = ctx.createLinearGradient(sx, sy, centerX, centerY)
+    trail.addColorStop(0, light + 'a8')
+    trail.addColorStop(1, '#fca6ce28')
+    ctx.strokeStyle = trail
+    ctx.lineWidth = 1.25
+    ctx.beginPath()
+    ctx.moveTo(sx, sy)
+    ctx.quadraticCurveTo(centerX + x * size * .5, centerY + (y + Math.sign(x) * .37) * size, centerX, centerY)
+    ctx.stroke()
+  }
 
-  function star(x, y, r, color) {
+  function planet(x, y, radius, light, edge, main = false) {
+    const sphere = ctx.createRadialGradient(x - radius * .47, y - radius * .51, 1, x, y, radius)
+    sphere.addColorStop(0, light)
+    sphere.addColorStop(.45, main ? '#d979ae' : edge)
+    sphere.addColorStop(.82, main ? '#793467' : '#794265')
+    sphere.addColorStop(.97, main ? '#4b3757' : '#523956')
+    sphere.addColorStop(1, main ? '#a3e4d5' : edge)
+    ctx.fillStyle = sphere
+    ctx.shadowBlur = main ? 29 : 13
+    ctx.shadowColor = edge
+    circle(x, y, radius)
+    ctx.fill()
+    ctx.shadowBlur = 0
+  }
+
+  for (const [x, y, radius, light, edge] of satellites) {
+    planet(centerX + x * size, centerY + y * size, radius * size, light, edge)
+  }
+  const radius = size * .38
+  planet(centerX, centerY, radius, '#ffe6f0', '#f3a0cb', true)
+
+  ctx.save()
+  circle(centerX, centerY, radius - 1)
+  ctx.clip()
+  ctx.translate(centerX, centerY)
+  ctx.rotate(-.36)
+  for (let i = 0; i < 7; i++) {
+    const y = radius * (-.61 + i * .2)
+    ctx.strokeStyle = i % 2 === 0 ? '#fcd1e546' : '#ffddf024'
+    ctx.lineWidth = i % 3 === 0 ? 2 : 1
+    ctx.beginPath()
+    ctx.moveTo(-radius * 1.2, y - 5)
+    ctx.bezierCurveTo(-radius * .3, y + 12, radius * .28, y - 8, radius * 1.2, y + 6)
+    ctx.stroke()
+  }
+  ctx.restore()
+
+  ctx.save()
+  ctx.translate(centerX, centerY)
+  ctx.strokeStyle = '#f1fff9'
+  ctx.shadowColor = '#a4f9ed'
+  ctx.shadowBlur = 10
+  ctx.lineWidth = Math.max(1.2, radius * .046)
+  ctx.lineJoin = 'round'
+  ctx.lineCap = 'round'
+  const unit = radius * .13
+  ctx.beginPath()
+  ctx.moveTo(-unit * 2, -unit)
+  ctx.lineTo(-unit * 3.6, 0)
+  ctx.lineTo(-unit * 2, unit)
+  ctx.moveTo(unit * 2, -unit)
+  ctx.lineTo(unit * 3.6, 0)
+  ctx.lineTo(unit * 2, unit)
+  ctx.moveTo(unit * .67, -unit * 1.45)
+  ctx.lineTo(-unit * .67, unit * 1.45)
+  ctx.stroke()
+  ctx.restore()
+
+  for (const [x, y, length, color] of [[.57, -.62, 6, '#b7f8ed'], [-.7, .61, 5, '#ffbae0'], [1.27, -.21, 4, '#f6b2d1']]) {
+    const sx = centerX + x * size
+    const sy = centerY + y * size
     ctx.fillStyle = color
     ctx.beginPath()
-    ctx.moveTo(x, y - r)
-    ctx.quadraticCurveTo(x + r * .19, y - r * .19, x + r, y)
-    ctx.quadraticCurveTo(x + r * .19, y + r * .19, x, y + r)
-    ctx.quadraticCurveTo(x - r * .19, y + r * .19, x - r, y)
-    ctx.quadraticCurveTo(x - r * .19, y - r * .19, x, y - r)
+    ctx.moveTo(sx, sy - length)
+    ctx.quadraticCurveTo(sx + 1, sy - 1, sx + length, sy)
+    ctx.quadraticCurveTo(sx + 1, sy + 1, sx, sy + length)
+    ctx.quadraticCurveTo(sx - 1, sy + 1, sx - length, sy)
+    ctx.quadraticCurveTo(sx - 1, sy - 1, sx, sy - length)
     ctx.fill()
   }
-  star(centerX + size * .84, centerY - size * .51, 9, '#b6f8e8')
-  star(centerX - size * .92, centerY + size * .32, 7, '#b2ecdf')
-  star(centerX + size * .38, centerY + size * .43, 6, '#ffbbd7')
-  star(centerX - size * .8, centerY - size * .54, 5, '#ed9cbf')
-  star(centerX + size * 1.12, centerY + size * .4, 4, '#eab3ce')
 }
 
 render()

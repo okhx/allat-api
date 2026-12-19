@@ -6,8 +6,10 @@ import { resolve, extname, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { waitUntil } from '@vercel/functions'
 import { detectModelCompany, fields, normalizeModel } from './catalog.js'
 import { openDatabase } from './database.js'
+import { StreamSpeed } from './stream-speed.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const publicDir = resolve(root, 'public')
@@ -176,22 +178,30 @@ async function signIn(res, user) {
   return json(res, 200, { user: { id: user.id, username: user.username, role: user.role } })
 }
 
+function localRunner(url) {
+  return !vercel && process.env.ALLOW_LOCAL_UPSTREAMS === '1' &&
+    ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.protocol === 'http:'
+}
+
 function providerUrl(value) {
   let url
   try { url = new URL(inputText(value, 'Base URL', 512)) } catch { throw new HttpError(400, 'Enter a valid API base URL.') }
-  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
-  const local = process.env.ALLOW_LOCAL_UPSTREAMS === '1' && loopback && url.protocol === 'http:'
-  if ((!local && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) {
+  if ((!localRunner(url) && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) {
     throw new HttpError(400, 'Use an HTTPS base URL with no credentials, query string or fragment.')
   }
   return url.href.replace(/\/+$/, '')
+}
+
+function providerAuth(provider) {
+  const key = decrypt(provider.secret)
+  return key ? { Authorization: 'Bearer ' + key } : {}
 }
 
 async function discover(provider) {
   let response
   try {
     response = await fetch(provider.url + '/models', {
-      headers: { Authorization: 'Bearer ' + decrypt(provider.secret), Accept: 'application/json' },
+      headers: { ...providerAuth(provider), Accept: 'application/json' },
       signal: AbortSignal.timeout(20_000),
       redirect: 'error'
     })
@@ -220,8 +230,8 @@ async function discover(provider) {
 
 async function saveModels(connection, provider, models) {
   const timestamp = Math.max(Date.now(), (provider.synced || 0) + 1)
-  const rows = await connection.all('SELECT id, provider_id, upstream_id FROM models')
-  const taken = new Set(rows.map(row => row.id))
+  const rows = await connection.all('SELECT id, provider_id, upstream_id, public_id FROM models LEFT JOIN model_aliases ON model_id = id')
+  const taken = new Set(rows.flatMap(row => [row.id, row.public_id]))
   const existing = new Map(rows.filter(row => row.provider_id === provider.id).map(row => [row.upstream_id, row.id]))
   const alias = provider.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || provider.id
   const values = []
@@ -247,27 +257,51 @@ async function saveModels(connection, provider, models) {
   return { count: models.size, synced: timestamp }
 }
 
-async function liveModels(admin = false) {
-  const rows = await db.all(`SELECT models.id, upstream_id, providers.name AS provider, metadata, overrides
-    FROM models JOIN providers ON provider_id = providers.id WHERE active = 1`)
+const resolveModelId = 'COALESCE((SELECT model_id FROM model_aliases WHERE public_id = ?), ?)'
+
+async function liveModels({ admin = false, publicCatalog = false, id } = {}) {
+  const rows = await db.all(`SELECT models.id, upstream_id, providers.name AS provider, metadata, overrides,
+      public_id, tokens_per_second, samples
+    FROM models JOIN providers ON provider_id = providers.id
+    LEFT JOIN model_aliases ON model_aliases.model_id = models.id
+    LEFT JOIN model_speed ON model_speed.model_id = models.id
+    WHERE active = 1${id === undefined ? '' : ' AND models.id = ' + resolveModelId}`, ...(id === undefined ? [] : [id, id]))
   return rows.map(row => {
     const upstream = JSON.parse(row.metadata)
-    upstream.company = detectModelCompany(row.upstream_id, upstream.name, upstream.company) || upstream.company
+    upstream.company = detectModelCompany(row.upstream_id, upstream.name, upstream.company) || (publicCatalog ? 'Other' : upstream.company)
     const overrides = JSON.parse(row.overrides)
-    return { id: row.id, ...upstream, ...overrides, provider: row.provider, ...(admin ? { upstream, overrides } : {}) }
+    return {
+      id: row.public_id || row.id, ...upstream, ...overrides, tps: row.tokens_per_second, tpsSamples: row.samples,
+      ...(!publicCatalog ? { provider: row.provider } : {}),
+      ...(admin ? { key: row.id, alias: row.public_id, providerModelId: row.upstream_id, upstream, overrides } : {})
+    }
   }).sort((a, b) => a.company.localeCompare(b.company) || a.name.localeCompare(b.name))
 }
 
 const apiKeyFor = req => req.headers.authorization?.match(/^Bearer (allat_[\w-]+)$/i)?.[1]
 const inferencePaths = new Set(['/chat/completions', '/responses', '/embeddings', '/completions'])
 
+function background(work) {
+  const promise = work.catch(error => console.error(error.code || error.name))
+  if (vercel) waitUntil(promise)
+}
+
+function recordSpeed(id, tps) {
+  return db.run(`INSERT INTO model_speed (model_id, tokens_per_second, samples)
+    SELECT id, ?, 1 FROM models WHERE id = ?
+    ON CONFLICT (model_id) DO UPDATE SET
+      tokens_per_second = model_speed.tokens_per_second * 0.75 + excluded.tokens_per_second * 0.25,
+      samples = model_speed.samples + 1`, tps, id)
+}
+
 async function gateway(req, res, path) {
   const secret = apiKeyFor(req)
-  const key = secret && await db.get('SELECT id, user_id FROM api_keys WHERE hash = ?', digest(secret))
+  const key = secret && await db.get('SELECT id, user_id, last_used FROM api_keys WHERE hash = ?', digest(secret))
   if (!key) throw new HttpError(401, 'Provide a valid Allat API key as a Bearer token.')
   await limit('api:' + key.user_id, 120)
-  if (!await db.run('UPDATE api_keys SET last_used = ? WHERE id = ?', Date.now(), key.id)) {
-    throw new HttpError(401, 'This Allat API key was revoked.')
+  const now = Date.now()
+  if (!key.last_used || now - key.last_used > 30_000) {
+    background(db.run('UPDATE api_keys SET last_used = ? WHERE id = ? AND (last_used IS NULL OR last_used < ?)', now, key.id, now - 30_000))
   }
   if (req.method === 'GET' && path === '/models') {
     const data = (await liveModels()).map(model => ({
@@ -278,23 +312,25 @@ async function gateway(req, res, path) {
   if (req.method === 'GET' && path.startsWith('/models/')) {
     let modelId
     try { modelId = decodeURIComponent(path.slice('/models/'.length)) } catch { throw new HttpError(400, 'Invalid model ID.') }
-    const model = (await liveModels()).find(row => row.id === modelId)
+    if (modelId.includes('\0')) throw new HttpError(400, 'Invalid model ID.')
+    const [model] = await liveModels({ id: modelId })
     if (!model) throw new HttpError(404, 'Model is not available.')
     return json(res, 200, { id: model.id, object: 'model', created: 0, owned_by: model.company })
   }
   if (req.method !== 'POST' || !inferencePaths.has(path)) throw new HttpError(404, 'API endpoint not found.')
   const body = await parseJson(req, 16 * 1024 * 1024)
-  if (typeof body.model !== 'string') throw new HttpError(400, 'Specify a model ID from GET /v1/models.')
-  const model = await db.get(`SELECT upstream_id, url, secret FROM models JOIN providers ON provider_id = providers.id
-    WHERE models.id = ? AND active = 1`, body.model)
+  if (typeof body.model !== 'string' || body.model.includes('\0')) throw new HttpError(400, 'Specify a model ID from GET /v1/models.')
+  const model = await db.get(`SELECT models.id, upstream_id, url, secret FROM models JOIN providers ON provider_id = providers.id
+    WHERE models.id = ${resolveModelId} AND active = 1`, body.model, body.model)
   if (!model) throw new HttpError(404, 'Model is not available.')
+  if (res.destroyed) return
   const abort = new AbortController()
   res.once('close', () => abort.abort())
   let upstream
   try {
     upstream = await fetch(model.url + path, {
       method: 'POST', redirect: 'error',
-      headers: { Authorization: 'Bearer ' + decrypt(model.secret), 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      headers: { ...providerAuth(model), 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ ...body, model: model.upstream_id }),
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(vercel ? 285_000 : 300_000)])
     })
@@ -311,12 +347,95 @@ async function gateway(req, res, path) {
     'Cache-Control': 'no-store',
     'X-Accel-Buffering': 'no'
   })
-  if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), res)
-  else res.end()
+  if (!upstream.body) return res.end()
+  const stream = Readable.fromWeb(upstream.body)
+  if (!streaming) return pipeline(stream, res)
+  res.flushHeaders()
+  const speed = new StreamSpeed()
+  const relay = pipeline(stream, speed, res)
+  background(relay.then(() => {
+    if (speed.tokensPerSecond != null) return recordSpeed(model.id, speed.tokensPerSecond)
+  }, () => {}))
+  await relay
+}
+
+const tokenUnits = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 }
+
+function parseOverrides(body) {
+  const overrides = {}
+  for (const [index, field] of fields.entries()) {
+    const value = body[field]
+    if (value == null || (typeof value === 'string' && !value.trim())) continue
+    const tokens = index >= 2
+    let number = value
+    if (typeof value === 'string') {
+      const match = value.trim().match(/^((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*([kmbt])?$/i)
+      const unit = match?.[2]?.toLowerCase()
+      number = match && (!unit || tokens) ? Number(match[1].replaceAll(',', '')) * (unit ? tokenUnits[unit] : 1) : NaN
+    }
+    if (typeof number !== 'number' || !Number.isFinite(number) || number < 0 || (tokens && (!Number.isSafeInteger(number) || number < 1))) {
+      throw new HttpError(400, tokens ? 'Enter a positive whole token count, such as 128K or 1M.' : 'Enter a nonnegative numeric price per million tokens.')
+    }
+    overrides[field] = number
+  }
+  return overrides
+}
+
+async function updateModel(id, body) {
+  const overrides = parseOverrides(body)
+  const name = inputText(body.name, 'Display name', 160, false)
+  if (name) overrides.name = name
+  let publicId
+  if (Object.hasOwn(body, 'publicId')) {
+    publicId = inputText(body.publicId, 'Public model ID', 320, false)
+    if (publicId && (!/^[a-zA-Z0-9._~@:+-]+(?:\/[a-zA-Z0-9._~@:+-]+)*$/.test(publicId) ||
+      publicId.split('/').some(segment => segment === '.' || segment === '..'))) {
+      throw new HttpError(400, 'Use letters, numbers or . _ ~ @ : + - / in the public model ID.')
+    }
+  }
+  await db.transaction('catalog', async connection => {
+    if (!await connection.run('UPDATE models SET overrides = ? WHERE id = ? AND active = 1', JSON.stringify(overrides), id)) {
+      throw new HttpError(404, 'Model not found.')
+    }
+    if (publicId === undefined) return
+    if (!publicId || publicId === id) {
+      await connection.run('DELETE FROM model_aliases WHERE model_id = ?', id)
+      return
+    }
+    if (await connection.get(`SELECT id FROM models WHERE id = ?
+      UNION ALL SELECT model_id AS id FROM model_aliases WHERE public_id = ? AND model_id <> ?`, publicId, publicId, id)) {
+      throw new HttpError(409, 'That model ID is already in use.')
+    }
+    await connection.run(`INSERT INTO model_aliases (model_id, public_id) VALUES (?, ?)
+      ON CONFLICT (model_id) DO UPDATE SET public_id = excluded.public_id`, id, publicId)
+  })
+}
+
+async function bulkUpdateModels(body) {
+  if (!Array.isArray(body.ids) || !body.ids.length || body.ids.length > 5000 ||
+    body.ids.some(id => typeof id !== 'string' || !id || id.length > 320 || id.includes('\0'))) {
+    throw new HttpError(400, 'Select between 1 and 5,000 models.')
+  }
+  const ids = [...new Set(body.ids)]
+  const overrides = parseOverrides(body)
+  if (!Object.keys(overrides).length) throw new HttpError(400, 'Enter at least one value to update.')
+  await db.transaction('catalog', async connection => {
+    for (let start = 0; start < ids.length; start += 200) {
+      const batch = ids.slice(start, start + 200)
+      const inList = batch.map(() => '?').join(', ')
+      const models = await connection.all(`SELECT id, overrides FROM models WHERE active = 1 AND id IN (${inList})`, ...batch)
+      if (models.length !== batch.length) throw new HttpError(409, 'A selected model is unavailable. Refresh the catalog and try again.')
+      const values = models.map(model => [model.id, JSON.stringify({ ...JSON.parse(model.overrides), ...overrides })])
+      await connection.run(`UPDATE models SET overrides = CASE id ${models.map(() => 'WHEN ? THEN CAST(? AS TEXT)').join(' ')}
+        END WHERE id IN (${inList})`, ...values.flat(), ...batch)
+    }
+  })
+  return ids.length
 }
 
 async function dashboard(req, res, path) {
   const method = req.method
+  if (method === 'GET' && path === '/catalog') return json(res, 200, { models: await liveModels({ publicCatalog: true }) })
   if (method !== 'GET') {
     const expected = publicOrigin || (req.headers.host ? 'http://' + req.headers.host : '')
     if ((req.headers.origin && req.headers.origin !== expected) || req.headers['sec-fetch-site'] === 'cross-site') {
@@ -370,7 +489,7 @@ async function dashboard(req, res, path) {
     return json(res, 200, {})
   }
   if (!user) throw new HttpError(401, 'Sign in to access the workspace.')
-  if (method === 'GET' && path === '/models') return json(res, 200, { models: await liveModels(user.role === 'admin') })
+  if (method === 'GET' && path === '/models') return json(res, 200, { models: await liveModels({ admin: user.role === 'admin' }) })
 
   if (path === '/keys' && method === 'GET') {
     const keys = await db.all('SELECT id, label, hint, created, last_used FROM api_keys WHERE user_id = ? ORDER BY created DESC', user.id)
@@ -422,9 +541,10 @@ async function dashboard(req, res, path) {
   }
   if (path === '/providers' && method === 'POST') {
     const body = await parseJson(req, 8192)
+    const url = providerUrl(body.url)
     const provider = {
       id: randomUUID(), name: inputText(body.name, 'Provider name', 64),
-      url: providerUrl(body.url), secret: encrypt(inputText(body.key, 'API key', 4096))
+      url, secret: encrypt(inputText(body.key, 'API key', 4096, !localRunner(new URL(url))))
     }
     const models = await discover(provider)
     const result = await db.transaction('catalog', async connection => {
@@ -449,10 +569,11 @@ async function dashboard(req, res, path) {
         const body = await parseJson(req, 8192)
         updated = { ...provider, url: providerUrl(body.url) }
         const key = inputText(body.key, 'API key', 4096, false)
-        if (!key && new URL(updated.url).origin !== new URL(provider.url).origin) {
+        const changedOrigin = new URL(updated.url).origin !== new URL(provider.url).origin
+        if (!key && !localRunner(new URL(updated.url)) && (changedOrigin || !decrypt(provider.secret))) {
           throw new HttpError(400, 'Enter an API key when changing the provider host.')
         }
-        if (key) updated.secret = encrypt(key)
+        if (key || changedOrigin) updated.secret = encrypt(key)
       }
       const models = await discover(updated)
       const result = await db.transaction('catalog', async connection => {
@@ -467,22 +588,14 @@ async function dashboard(req, res, path) {
     }
   }
 
+  if (path === '/models' && method === 'PATCH') {
+    return json(res, 200, { count: await bulkUpdateModels(await parseJson(req, 2 * 1024 * 1024)) })
+  }
   if (path.startsWith('/models/') && method === 'PATCH') {
     let id
     try { id = decodeURIComponent(path.slice('/models/'.length)) } catch { throw new HttpError(400, 'Invalid model ID.') }
-    const body = await parseJson(req, 8192)
-    const overrides = {}
-    for (const [index, field] of fields.entries()) {
-      if (body[field] === null || body[field] === undefined) continue
-      const value = body[field]
-      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (index >= 2 && (!Number.isSafeInteger(value) || !value))) {
-        throw new HttpError(400, 'Use nonnegative prices and positive whole token limits.')
-      }
-      overrides[field] = value
-    }
-    if (!await db.run('UPDATE models SET overrides = ? WHERE id = ? AND active = 1', JSON.stringify(overrides), id)) {
-      throw new HttpError(404, 'Model not found.')
-    }
+    if (id.includes('\0')) throw new HttpError(400, 'Invalid model ID.')
+    await updateModel(id, await parseJson(req, 8192))
     return json(res, 200, {})
   }
   throw new HttpError(404, 'Endpoint not found.')

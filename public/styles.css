@@ -104,11 +104,20 @@ tr:hover td{background:#fffbfd}
 .company-label img{width:13px;height:13px}
 .metric{font:500 12px var(--mono);font-variant-numeric:tabular-nums}
 .price{color:#176d61}
+.measured-speed{color:var(--teal);font-weight:700}
+.selection-cell{width:34px;text-align:center}
+.selection-cell input{width:15px;height:15px;margin:0;vertical-align:middle;accent-color:var(--berry);cursor:pointer}
+.bulk-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 10px;padding:7px 9px 7px 13px;border:1px solid #ebccdb;border-radius:9px;background:#faeaf1;color:#71354f;font-weight:700}
+.metric-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
+.dialog-body code{overflow-wrap:anywhere}
+.provider-actions{justify-content:flex-end;flex-wrap:wrap}
 .row-actions{display:flex;justify-content:flex-end;align-items:center;gap:2px}
 .table-foot{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding:11px 17px;font-size:11px;color:var(--muted)}
 .empty{padding:33px 22px;text-align:center;line-height:1.5;color:var(--muted);white-space:normal}
 .empty h3{font-size:17px;margin-bottom:4px;color:var(--ink)}
 .empty .btn{margin-top:14px}
+.catalog-table:has(td.empty){min-width:0}
+.catalog-table:has(td.empty) thead{display:none}
 .site-foot{display:flex;justify-content:space-between;gap:12px;margin-top:19px;color:#786974;font-size:11px}
 .site-foot a:hover{color:var(--pink)}
 .panel{padding:22px;margin-bottom:16px}

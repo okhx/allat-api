@@ -63,6 +63,17 @@ CREATE TABLE IF NOT EXISTS models (
   UNIQUE (provider_id, upstream_id)
 );
 
+CREATE TABLE IF NOT EXISTS model_aliases (
+  model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
+  public_id TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS model_speed (
+  model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
+  tokens_per_second DOUBLE PRECISION NOT NULL,
+  samples INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket_key TEXT PRIMARY KEY,
   hits INTEGER NOT NULL,

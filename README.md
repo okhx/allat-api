@@ -16,11 +16,11 @@ npm start
 
 ## Catalog and routing
 
-Allat imports a provider's `GET /models` catalog when you connect it, edit it or select **Sync models**. It detects model companies from model IDs, names and ownership metadata. Known companies and model families use brand marks. Unrecognized companies use a monogram.
+Allat imports a provider's `GET /models` catalog when you connect it, edit it or select **Sync models**. The homepage shows the active model catalog publicly. Members still need an Allat key to make inference requests. The catalog detects model companies from IDs, names and ownership metadata.
 
-Prices are shown in USD per million tokens. Providers that report per-token prices are converted automatically. Context and maximum input and output values are distinct fields. If an upstream omits a field, the catalog shows a dash. Administrators can supply or correct display values from the model catalog. These overrides persist across syncs. The connected provider meters inference and determines the actual charges.
+Prices are shown in USD per million tokens. The catalog shows separate context, input and output limits when available. Administrators can edit one model or select multiple rows and use **Edit selected** to apply shared prices and token limits. Token fields accept shorthand such as `128K`, `1M` and `1.5M`. Blank bulk fields leave the existing values in place. The connected provider meters inference and determines the actual charges.
 
-When providers share an upstream model ID, the first keeps the original ID and additional routes get distinct IDs. Use the public ID shown in the live catalog.
+Administrators can set a public model ID and display name for each model. **Public model ID** is the value clients send to Allat. Allat forwards the provider's own ID to the upstream, and passes the provider's response through. The model's original Allat ID remains accepted for existing clients. Aliases and display overrides persist across syncs.
 
 ```sh
 curl http://localhost:3000/v1/models \
@@ -28,6 +28,16 @@ curl http://localhost:3000/v1/models \
 ```
 
 Use the same base URL and key in an OpenAI-compatible client. The gateway forwards chat completions, responses, embeddings and text completions where supported. Streaming responses pass through as server-sent events. The site includes a quickstart with examples for the current domain.
+
+### Output speed
+
+The catalog shows a moving average of the output tokens per second Allat observed on streams that reported usage. It starts after the first streamed output and excludes time waiting for that output. With compatible chat providers, send `"stream": true` and `"stream_options": {"include_usage": true}` to supply the token count. Rows without a usable sample show a dash. Allat forwards chunks as they arrive. The upstream model and hardware determine token generation speed. [OpenAI streaming usage](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events/)
+
+### Connect a self-hosted runner
+
+Run an OpenAI-compatible server such as Ollama or vLLM on your own machine or GPU host. In Allat, go to **Providers → Connect runner** and enter its `/v1` base URL and bearer key. Allat imports the models the runner serves. [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility), [vLLM server](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/)
+
+For an Ollama runner on the same machine as a standalone Allat server, start Ollama, pull a model with `ollama pull qwen3:8b`, and start Allat with `ALLOW_LOCAL_UPSTREAMS=1 npm start`. Enter `http://127.0.0.1:11434/v1` in the runner form. For Vercel, use a reachable HTTPS runner protected by a bearer key. If you use Ollama, put the bearer check on the HTTPS reverse proxy in front of it.
 
 ## Run on your domain
 
@@ -42,7 +52,7 @@ Vercel serves the website and runs the gateway, including the dashboard API unde
 ### 1. Create the database
 
 1. Open **SQL Editor** in Neon and select the branch and database you want Allat to use.
-2. Paste and run the entire [schema.sql](schema.sql). Use a fresh database for Allat. The schema can be run again safely on that database. Existing local SQLite records are separate from this database.
+2. Paste and run the entire [schema.sql](schema.sql). For an existing Allat database, rerun the same file before deploying this update. It adds the alias and speed tables without moving existing accounts or models. Local SQLite creates the new tables on startup.
 3. In Neon, click **Connect**, enable **Connection pooling**, and copy the connection string for the same branch and database. [Neon connection pooling](https://neon.com/docs/connect/connection-pooling)
 
 ### 2. Set production environment variables
