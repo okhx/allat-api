@@ -130,6 +130,19 @@ const numberFormat = new Intl.NumberFormat('en-US')
 const priceFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })
 const speedFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
 const credits = value => priceFormat.format(value / 1_000_000)
+const coinIcons = { USDT: 'usdt', GRAM: 'gram', TRX: 'trx', SOL: 'sol', BNB: 'bnb', ETH: 'eth', LTC: 'ltc' }
+const networkIcons = { TRX: 'tron', BSC: 'bnb', ETH: 'ethereum', GRAM: 'ton', SOL: 'sol', LTC: 'ltc' }
+
+function paymentIcons(method) {
+  const coin = Object.hasOwn(coinIcons, method?.asset) ? coinIcons[method.asset] : ''
+  const network = Object.hasOwn(networkIcons, method?.networkCode) ? networkIcons[method.networkCode] : ''
+  return [coin, network].filter(Boolean).map(asset => `<img src="/payment-icons/${asset}.svg" alt="" width="18" height="18">`).join('')
+}
+
+function paymentMethodLabel(method) {
+  return `<span class="payment-method-label"><span class="payment-icons" aria-hidden="true">${paymentIcons(method)}</span>
+    <span>${e(method.asset)} <span class="subtle">· ${e(method.network)}</span></span></span>`
+}
 function displayMetric(value, price) {
   if (value == null) return '<span class="subtle" title="Unavailable">—</span>'
   if (price) return '<span class="price">$' + (value > 0 && value < 0.000001 ? value.toPrecision(2) : priceFormat.format(value)) + '</span>'
@@ -281,7 +294,7 @@ function walletView() {
   const { balance, paymentsEnabled, topups, ledger } = state.wallet
   const invoices = topups.map(invoice => `<tr>
     <td>${date(invoice.created)}</td><td class="mono">${credits(invoice.amount)}</td>
-    <td>${e(invoice.asset)} <span class="subtle">· ${e(invoice.network)}</span></td>
+    <td>${paymentMethodLabel(invoice)}</td>
     <td><span class="pill${invoice.status === 'paid' ? ' live' : ''}">${e(invoice.payment?.status === 'confirming' ? 'Confirming' : invoice.status)}</span></td>
     <td>${['active', 'creating'].includes(invoice.status) ? button('View top-up', 'view-topup', { attrs: `data-id="${e(invoice.id)}"` }) : ''}</td>
   </tr>`).join('')
@@ -502,6 +515,7 @@ function paymentDialog(order) {
   openDialog(title,
     `Send exactly the displayed ${e(payment.asset)} amount on ${e(payment.network)}. Allat adds ${credits(order.amount)} credits after confirmation.` +
     (payment.asset === 'LTC' ? ' Use a standard Litecoin transfer. Lave Pay does not accept MWEB transfers.' : ''),
+    `<p class="payment-label">${paymentMethodLabel(order)}</p>` +
     code('Exact amount', payment.amount) + code('Recipient address', payment.address) +
     `<p class="dialog-body">${payment.status === 'confirming' ? 'Transfer detected. Awaiting network confirmations.' :
       'Invoice expires ' + e(new Date(payment.expires).toLocaleString()) + '.'}</p>
@@ -653,8 +667,12 @@ document.addEventListener('click', async event => {
       const methods = state.wallet?.paymentMethods || []
       const options = methods.map(method => `<option value="${e(method.id)}">${e(method.asset)} · ${e(method.network)}</option>`).join('')
       openDialog('Top up with crypto', 'Choose 1 to 500 credits and a coin and network. Lave Pay quotes the exact crypto amount when it creates the invoice.',
-        formMarkup('create-topup', formField('Amount in credits (USD)', 'amount', 'required type="number" min="1" max="500" step="0.01" placeholder="10.00"') +
-          `<label>Coin and network<select name="method" required>${options}</select></label>` +
+        formMarkup('create-topup', formField('Amount in credits (USD)', 'amount', 'class="topup-control" required type="number" min="1" max="500" step="0.01" placeholder="10.00"') +
+          `<label>Coin and network<span class="payment-select">
+            <select class="topup-control" name="method" required>${options}</select>
+            <span class="payment-icons" data-payment-icons aria-hidden="true">${paymentIcons(methods[0])}</span>
+            <span class="payment-chevron" aria-hidden="true">${icon('chevron')}</span>
+          </span></label>` +
           `<input type="hidden" name="id" value="${crypto.randomUUID()}">`, 'Create invoice'))
     }
     if (action === 'view-topup' || action === 'check-topup') {
@@ -700,6 +718,13 @@ document.addEventListener('click', async event => {
   } catch (error) {
     flash(error.message)
   }
+})
+
+dialog.addEventListener('change', event => {
+  const select = event.target
+  if (!select.matches('.payment-select select')) return
+  const method = state.wallet?.paymentMethods.find(option => option.id === select.value)
+  dialog.querySelector('[data-payment-icons]').innerHTML = paymentIcons(method)
 })
 
 function updateModelRows() {

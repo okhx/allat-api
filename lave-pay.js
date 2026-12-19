@@ -64,7 +64,7 @@ function publicTopup(row) {
   const method = orderMethod(row)
   return {
     id: row.id, amount: row.amount, status: row.status, created: row.created,
-    asset: method.asset, network: method.name,
+    asset: method.asset, network: method.name, networkCode: method.network,
     ...(row.status === 'active' ? { payment: { ...JSON.parse(row.payment), asset: method.asset } } : {})
   }
 }
@@ -75,7 +75,9 @@ export async function walletPage(db, userId) {
     db.all('SELECT * FROM topups WHERE user_id = ? ORDER BY created DESC LIMIT 30', userId),
     db.all('SELECT amount, label, created FROM wallet_entries WHERE user_id = ? ORDER BY created DESC LIMIT 30', userId)
   ])
-  const paymentMethods = paymentsEnabled ? [...methods].map(([id, { asset, name }]) => ({ id, asset, network: name })) : []
+  const paymentMethods = paymentsEnabled ? [...methods].map(([id, { asset, name, network }]) => ({
+    id, asset, network: name, networkCode: network
+  })) : []
   return { balance, topups: invoices.map(publicTopup), ledger, paymentsEnabled, paymentMethods }
 }
 

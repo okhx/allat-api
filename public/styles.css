@@ -7,7 +7,7 @@ button,a{color:inherit}
 button{cursor:pointer}
 a{text-decoration:none}
 button:disabled{opacity:.56;cursor:wait}
-button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #b6386e;outline-offset:3px}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #b6386e;outline-offset:3px}
 h1,h2,h3,p{margin:0}
 svg{display:block}
 .ico{width:18px;height:18px;flex:none}
@@ -113,6 +113,15 @@ tr:hover td{background:#fffbfd}
 .balance-panel h2 span{font-size:.6em;color:var(--muted)}
 .wallet-section h2{font-size:21px;margin-bottom:10px}
 .payment-label{margin-top:14px;font-weight:700}
+.payment-method-label,.payment-icons{display:inline-flex;align-items:center;gap:7px}
+.payment-icons{gap:3px}
+.payment-icons img{display:block;flex:none}
+.payment-icons img+img{width:20px;height:20px;padding:2px;border:1px solid var(--line);border-radius:50%;background:#faf3f7}
+.payment-select{position:relative;display:block;min-width:0}
+.payment-select .payment-icons,.payment-chevron{position:absolute;top:50%;transform:translateY(-50%);pointer-events:none}
+.payment-select .payment-icons{left:10px}
+.payment-chevron{right:10px;color:var(--muted)}
+.payment-chevron .ico{width:15px;height:15px;transform:rotate(90deg)}
 dialog select,dialog textarea{min-height:39px;border:1px solid #e3d6de;border-radius:7px;background:#fff;padding:7px 10px;color:var(--ink);width:100%;font:inherit}
 dialog textarea{resize:vertical}
 .dialog-body code{overflow-wrap:anywhere}
@@ -144,6 +153,8 @@ dialog::backdrop{background:#29192569;backdrop-filter:blur(2px)}
 dialog form{display:grid;gap:13px;margin-top:17px}
 dialog label{display:grid;gap:5px;font-weight:700;color:var(--ink)}
 dialog input{min-height:39px;border:1px solid #e3d6de;border-radius:7px;background:#fff;padding:0 10px;color:var(--ink);width:100%}
+dialog .topup-control{width:100%;height:44px;min-height:44px;padding-block:0}
+dialog .payment-select select{appearance:none;padding-inline:57px 30px;text-overflow:ellipsis}
 dialog .btn{min-height:39px}
 .form-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:3px}
 .form-error{color:#a02e55;font-size:13px}
