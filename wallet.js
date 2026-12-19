@@ -25,12 +25,13 @@ export function holdFunds(db, userId, amount) {
   })
 }
 
-export function captureFunds(db, userId, hold, model) {
+export function captureFunds(db, userId, hold, model, actualAmount) {
   return db.transaction('wallet:' + userId, async connection => {
     const row = await connection.get('SELECT amount FROM wallet_holds WHERE id = ? AND user_id = ? AND expires > ?', hold, userId, Date.now())
     if (!row) throw new HttpError(503, 'The balance authorization expired.')
     await connection.run('DELETE FROM wallet_holds WHERE id = ?', hold)
-    await addEntry(connection, 'request:' + hold, userId, -row.amount, model)
+    const amount = actualAmount ?? row.amount
+    if (amount) await addEntry(connection, 'request:' + hold, userId, -amount, model)
   })
 }
 

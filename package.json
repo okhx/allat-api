@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "check": "node --check app.js && node --check server.js && node --check database.js && node --check catalog.js && node --check stream-speed.js && node --check http-error.js && node --check wallet.js && node --check lave-pay.js && node --check public/app.js"
+    "check": "node --check app.js && node --check server.js && node --check database.js && node --check catalog.js && node --check stream-speed.js && node --check http-error.js && node --check wallet.js && node --check token-billing.js && node --check lave-pay.js && node --check public/app.js"
   },
   "dependencies": {
     "@vercel/functions": "^4.0.4",

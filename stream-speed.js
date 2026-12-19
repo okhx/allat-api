@@ -1,5 +1,6 @@
 import { Transform } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
+import { tokenUsage } from './token-billing.js'
 
 function hasToken(event) {
   if (/^response\.(?:output_text|refusal|reasoning_text|reasoning_summary_text|function_call_arguments|custom_tool_call_input)\.delta$/.test(event.type)) {
@@ -19,8 +20,10 @@ export class StreamSpeed extends Transform {
   #skipping = false
   #first = null
   #sample = null
+  #usage = null
 
   get tokensPerSecond() { return this.#sample }
+  get usage() { return this.#usage }
 
   _transform(chunk, _encoding, done) {
     try {
@@ -65,6 +68,7 @@ export class StreamSpeed extends Transform {
     let event
     try { event = JSON.parse(data) } catch { return }
     if (!event || typeof event !== 'object') return
+    this.#usage = tokenUsage(event) || this.#usage
     if (this.#first === null && hasToken(event)) this.#first = performance.now()
     const usage = event.response?.usage ?? event.usage
     const output = usage?.output_tokens ?? usage?.completion_tokens

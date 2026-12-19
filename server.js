@@ -12,6 +12,7 @@ import { openDatabase } from './database.js'
 import { StreamSpeed } from './stream-speed.js'
 import { HttpError } from './http-error.js'
 import { captureFunds, creditUnits, holdFunds } from './wallet.js'
+import { meteredRates, prepareMeteredRequest, tokenCharge, tokenUsage } from './token-billing.js'
 import { laveWebhook, topup, walletPage } from './lave-pay.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
@@ -115,7 +116,7 @@ async function readBytes(stream, maximum, status = 413) {
     if (size > maximum) {
       if (stream.resume) stream.resume()
       else void stream.cancel().catch(() => {})
-      throw new HttpError(status, status === 413 ? 'Request body is too large.' : 'Provider model list is too large.')
+      throw new HttpError(status, status === 413 ? 'Request body is too large.' : 'The upstream response is too large.')
     }
     chunks.push(chunk)
   }
@@ -359,6 +360,58 @@ async function probeCatalog(providerId) {
   await Promise.all(rows.map(row => probeModel(row.id, day)))
 }
 
+function inferenceHeaders(streaming) {
+  return {
+    'Content-Type': streaming ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Accel-Buffering': 'no'
+  }
+}
+
+async function relayMetered(upstream, res, model, embeddings, charge) {
+  if (!upstream.body) throw new HttpError(502, 'The upstream response contains no token usage.')
+  const streaming = upstream.headers.get('content-type')?.includes('text/event-stream')
+  if (!streaming) {
+    const bytes = await readBytes(upstream.body, 16 * 1024 * 1024, 502)
+    let payload
+    try { payload = JSON.parse(bytes.toString('utf8')) } catch {
+      throw new HttpError(502, 'The upstream returned invalid JSON.')
+    }
+    await charge(tokenUsage(payload, embeddings))
+    if (!res.destroyed) {
+      res.writeHead(upstream.status, inferenceHeaders(false))
+      res.end(bytes)
+    }
+    return
+  }
+  const speed = new StreamSpeed()
+  if (!res.destroyed) {
+    res.writeHead(upstream.status, inferenceHeaders(true))
+    res.flushHeaders()
+  }
+  const sink = new Writable({
+    write(chunk, _encoding, done) {
+      if (res.destroyed || res.writableEnded || res.write(chunk)) return done()
+      function ready() {
+        res.off('drain', ready)
+        res.off('close', ready)
+        done()
+      }
+      res.once('drain', ready)
+      res.once('close', ready)
+    }
+  })
+  try {
+    await pipeline(Readable.fromWeb(upstream.body), speed, sink)
+  } catch (error) {
+    if (speed.usage) await charge(speed.usage)
+    throw error
+  }
+  await charge(speed.usage)
+  if (speed.tokensPerSecond != null) background(recordSpeed(model.id, speed.tokensPerSecond))
+  if (!res.destroyed) res.end()
+}
+
 async function gateway(req, res, path) {
   const secret = apiKeyFor(req)
   const key = secret && await db.get('SELECT id, user_id, last_used FROM api_keys WHERE hash = ?', digest(secret))
@@ -385,21 +438,29 @@ async function gateway(req, res, path) {
   if (req.method !== 'POST' || !inferencePaths.has(path)) throw new HttpError(404, 'API endpoint not found.')
   const body = await parseJson(req, 16 * 1024 * 1024)
   if (typeof body.model !== 'string' || body.model.includes('\0')) throw new HttpError(400, 'Specify a model ID from GET /v1/models.')
-  const model = await db.get(`SELECT models.id, upstream_id, url, secret, overrides FROM models JOIN providers ON provider_id = providers.id
+  const model = await db.get(`SELECT models.id, upstream_id, url, secret, metadata, overrides FROM models JOIN providers ON provider_id = providers.id
     WHERE models.id = ${resolveModelId} AND active = 1`, body.model, body.model)
   if (!model) throw new HttpError(404, 'Model is not available.')
   if (res.destroyed) return
-  const abort = new AbortController()
-  res.once('close', () => abort.abort())
   const access = JSON.parse(model.overrides)
-  const hold = access.access === 'paid' ? await holdFunds(db, key.user_id, access.requestPrice) : null
+  const byToken = access.access === 'metered'
+  const metadata = byToken ? { ...JSON.parse(model.metadata), ...access, upstream_id: model.upstream_id } : null
+  const rates = byToken ? meteredRates(metadata, 503) : null
+  const upstreamBody = { ...body, model: model.upstream_id }
+  const metered = byToken ? prepareMeteredRequest(upstreamBody, path, metadata, rates) : null
+  const abort = new AbortController()
+  // A metered stream may only report usage at the end, even after the client disconnects.
+  if (!metered) res.once('close', () => abort.abort())
+  const reservation = metered?.reserve ?? (access.access === 'paid' ? access.requestPrice : 0)
+  const hold = reservation ? await holdFunds(db, key.user_id, reservation) : null
   let upstream
   let captured = false
   try {
+    if (res.destroyed) throw new HttpError(499, 'The request was cancelled.')
     upstream = await providerFetch(model, path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ ...body, model: model.upstream_id }),
+      body: metered?.json ?? JSON.stringify(upstreamBody),
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(vercel ? 285_000 : 300_000)])
     })
     if (!upstream.ok) {
@@ -408,6 +469,16 @@ async function gateway(req, res, path) {
       throw new HttpError(status, message)
     }
     if (abort.signal.aborted) throw new HttpError(499, 'The request was cancelled.')
+    if (metered) {
+      const relay = relayMetered(upstream, res, model, metered.embeddings, async usage => {
+        if (!usage) throw new HttpError(502, 'The upstream response contains no token usage.')
+        const label = `Model request: ${body.model} (${usage.input} input / ${usage.output} output tokens)`
+        await captureFunds(db, key.user_id, hold, label, tokenCharge(rates, usage))
+        captured = true
+      })
+      if (vercel) waitUntil(relay.catch(() => {}))
+      return await relay
+    }
     if (hold) {
       await captureFunds(db, key.user_id, hold, 'Model request: ' + body.model)
       captured = true
@@ -419,11 +490,7 @@ async function gateway(req, res, path) {
     if (hold && !captured) await db.run('DELETE FROM wallet_holds WHERE id = ?', hold)
   }
   const streaming = upstream.headers.get('content-type')?.includes('text/event-stream')
-  res.writeHead(upstream.status, {
-    'Content-Type': streaming ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Accel-Buffering': 'no'
-  })
+  res.writeHead(upstream.status, inferenceHeaders(streaming))
   if (!upstream.body) return res.end()
   const stream = Readable.fromWeb(upstream.body)
   if (!streaming) return pipeline(stream, res)
@@ -456,7 +523,7 @@ function parseOverrides(body) {
     overrides[field] = number
   }
   if (Object.hasOwn(body, 'access') && body.access !== '') {
-    if (!['unpriced', 'free', 'paid'].includes(body.access)) throw new HttpError(400, 'Choose a model access option.')
+    if (!['unpriced', 'free', 'paid', 'metered'].includes(body.access)) throw new HttpError(400, 'Choose a model access option.')
     overrides.access = body.access
     const price = body.access === 'paid' ? creditUnits(body.requestPrice) : null
     if (body.access === 'paid' && (!price || price > 1_000_000_000)) {
@@ -480,15 +547,19 @@ async function updateModel(id, body) {
     }
   }
   await db.transaction('catalog', async connection => {
-    const current = await connection.get('SELECT overrides FROM models WHERE id = ? AND active = 1', id)
+    const current = await connection.get('SELECT metadata, overrides FROM models WHERE id = ? AND active = 1', id)
     if (!current) throw new HttpError(404, 'Model not found.')
+    const saved = JSON.parse(current.overrides)
+    for (const field of [...fields, 'name']) {
+      if (!Object.hasOwn(body, field) && Object.hasOwn(saved, field)) overrides[field] = saved[field]
+    }
     if (!Object.hasOwn(overrides, 'access')) {
-      const saved = JSON.parse(current.overrides)
       if (saved.access) {
         overrides.access = saved.access
         overrides.requestPrice = saved.requestPrice
       }
     }
+    if (overrides.access === 'metered') meteredRates({ ...JSON.parse(current.metadata), ...overrides })
     if (!await connection.run('UPDATE models SET overrides = ? WHERE id = ? AND active = 1', JSON.stringify(overrides), id)) {
       throw new HttpError(404, 'Model not found.')
     }
@@ -518,9 +589,13 @@ async function bulkUpdateModels(body) {
     for (let start = 0; start < ids.length; start += 200) {
       const batch = ids.slice(start, start + 200)
       const inList = batch.map(() => '?').join(', ')
-      const models = await connection.all(`SELECT id, overrides FROM models WHERE active = 1 AND id IN (${inList})`, ...batch)
+      const models = await connection.all(`SELECT id, metadata, overrides FROM models WHERE active = 1 AND id IN (${inList})`, ...batch)
       if (models.length !== batch.length) throw new HttpError(409, 'A selected model is unavailable. Refresh the catalog and try again.')
-      const values = models.map(model => [model.id, JSON.stringify({ ...JSON.parse(model.overrides), ...overrides })])
+      const values = models.map(model => {
+        const updated = { ...JSON.parse(model.overrides), ...overrides }
+        if (updated.access === 'metered') meteredRates({ ...JSON.parse(model.metadata), ...updated })
+        return [model.id, JSON.stringify(updated)]
+      })
       await connection.run(`UPDATE models SET overrides = CASE id ${models.map(() => 'WHEN ? THEN CAST(? AS TEXT)').join(' ')}
         END WHERE id IN (${inList})`, ...values.flat(), ...batch)
     }

@@ -41,9 +41,13 @@ Paste up to ten API keys for a provider, one per line. Allat encrypts the pool, 
 
 ### Model access and crypto top-ups
 
-In **Models → Edit model metadata**, choose **Free** to allow calls with zero credits or **Paid per request** to require and charge the credit price you enter. Bulk edits can set this too. Existing unpriced models continue routing at zero credit cost until you configure them. Published input/output prices are upstream metadata, and the **Access** column displays the fixed Allat charge. All requests require an Allat API key.
+In **Models → Edit model metadata**, choose **Paid per 1M tokens** to bill the catalog's input and output prices. Both rates are required, with zero allowed for one direction. Bulk edits can switch several models to token billing while keeping their individual rates.
 
-Allat reserves the charge before contacting the upstream, releases it if the upstream returns an error before the response starts, and applies the charge once the upstream accepts the request. A stream that stops after it starts can still use credits.
+For example, at 2 credits per million input tokens and 8 credits per million output tokens, a request with 1,000 input and 500 output tokens costs 0.006 credits. Allat reserves estimated funds during the request, settles from the provider's reported token counts, and releases the unused hold. Charges round up to the nearest millionth of a credit. If actual usage exceeds the estimate, Allat records the actual charge and future paid requests require a sufficient balance. Token-priced generation defaults to an output cap of 1,024 tokens, or a lower catalog limit, when the client supplies no cap.
+
+Providers must report token usage for token billing. Allat requests usage on compatible streams and can continue reading an accepted stream after a client disconnects to settle reported usage. If usage is unavailable, Allat reports an upstream error and releases the hold. [OpenAI token usage](https://developers.openai.com/api/docs/guides/token-counting)
+
+**Free** models use zero credits. **Paid per request** uses an explicit flat price when the upstream accepts the request. Existing unpriced models continue routing at zero credit cost until configured. All requests require an Allat API key.
 
 1. Set `LAVE_PAY_API_KEY` to the Lave Pay merchant key. Set `LAVE_PAY_WEBHOOK_SECRET` to the merchant's webhook signing secret. Add both to Vercel Production, then redeploy. [Lave Pay merchant API](https://laveshka.io/docs/lave-pay)
 2. In Lave Pay, set the webhook URL to `https://YOUR-ALLAT-DOMAIN/api/lave-pay/webhook` and run the merchant's webhook test.

@@ -183,7 +183,8 @@ function modelRows() {
     <td><div class="model-cell">${brand(model.company)}<div><div class="model-title">${e(model.name)}</div><div class="model-id" title="${e(model.id)}">${e(model.id)}</div></div></div></td>
     <td class="company"><span class="company-label">${logoImg(model.company, true)}${e(model.company)}</span></td>
     <td>${model.access === 'free' ? '<span class="pill live">Free</span>' : model.access === 'paid' ?
-      `<span class="pill" title="Credits per request">${credits(model.requestPrice)} / request</span>` : '<span class="subtle">—</span>'}</td>
+      `<span class="pill" title="Credits per request">${credits(model.requestPrice)} / request</span>` : model.access === 'metered' ?
+      '<span class="pill" title="Billed from the input and output rates shown in this row">Per 1M tokens</span>' : '<span class="subtle">—</span>'}</td>
     ${columns.map(([field], index) => `<td class="metric">${displayMetric(model[field], index < 2)}</td>`).join('')}
     <td class="metric" title="${model.tpsSamples ? 'Measured across ' + numberFormat.format(model.tpsSamples) + ' streams with usage data' : 'Waiting for a stream with usage data'}">
       ${model.tps == null ? '<span class="subtle">—</span>' : '<span class="measured-speed">' + speedFormat.format(model.tps) + '</span>'}
@@ -366,7 +367,7 @@ function docsPage() {
       <dt>POST /v1/completions</dt><dd>Create a text completion.</dd>
     </dl><p>Inference endpoint and streaming support depend on the upstream model and provider.</p></section>
     <section class="panel"><h2>Streaming speed</h2><p>Allat measures output tokens per second from short probes and completed streams that report usage. For compatible chat providers, send <code>stream: true</code> and <code>stream_options: { "include_usage": true }</code>.</p></section>
-    <section class="panel"><h2>Balance and access</h2><p>Free models require an Allat API key and use zero credits. Paid models charge the per-request rate shown in the catalog. Use the Balance page to top up with crypto.</p></section>`
+    <section class="panel"><h2>Balance and access</h2><p>Free models require an Allat API key and use zero credits. Token-priced models multiply the catalog's input and output rates by actual reported usage. Fixed-price models use the charge in the Access column. Use Balance to top up with crypto.</p></section>`
 }
 
 const views = { models: modelPage, keys: keysPage, docs: docsPage, wallet: walletView, providers: providerPage, invites: invitesPage }
@@ -479,11 +480,13 @@ function metricFields(model) {
 
 function accessFields(model, bulk = false) {
   const mode = model?.access || (bulk ? '' : 'unpriced')
-  const choices = [...(bulk ? [['', 'Keep current access']] : []), ['unpriced', 'Unpriced'], ['free', 'Free'], ['paid', 'Paid per request']]
-  return `<div class="metric-fields"><label>Model access<select name="access">
+  const choices = [...(bulk ? [['', 'Keep current access']] : []), ['unpriced', 'Unpriced'], ['free', 'Free'], ['metered', 'Paid per 1M tokens'], ['paid', 'Paid per request']]
+  return `<div class="metric-fields"><label>Model access<select name="access" aria-describedby="token-price-hint">
     ${choices.map(([value, label]) => `<option value="${value}"${mode === value ? ' selected' : ''}>${label}</option>`).join('')}
-    </select></label>${formField('Credits per paid request', 'requestPrice', `inputmode="decimal" maxlength="13" placeholder="0.0025"
-      value="${e(model?.requestPrice ? (model.requestPrice / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') : '')}"`)}</div>`
+    </select></label><div id="request-price-field" ${mode === 'paid' ? '' : 'hidden'}>
+    ${formField('Credits per paid request', 'requestPrice', `inputmode="decimal" maxlength="13" placeholder="0.0025"
+      value="${e(model?.requestPrice ? (model.requestPrice / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') : '')}"`)}</div></div>
+    <p class="subtle" id="token-price-hint" ${mode === 'metered' ? '' : 'hidden'}>Uses the input and output prices below. Credit charges are proportional to tokens used.</p>`
 }
 
 function modelDialog(model) {
@@ -722,6 +725,10 @@ document.addEventListener('click', async event => {
 
 dialog.addEventListener('change', event => {
   const select = event.target
+  if (select.matches('select[name="access"]')) {
+    dialog.querySelector('#request-price-field').hidden = select.value !== 'paid'
+    dialog.querySelector('#token-price-hint').hidden = select.value !== 'metered'
+  }
   if (!select.matches('.payment-select select')) return
   const method = state.wallet?.paymentMethods.find(option => option.id === select.value)
   dialog.querySelector('[data-payment-icons]').innerHTML = paymentIcons(method)
