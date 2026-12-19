@@ -33,6 +33,26 @@ Use the same base URL and key in an OpenAI-compatible client. The gateway forwar
 
 The catalog shows a moving average of the output tokens per second Allat observed on streams that reported usage. It starts after the first streamed output and excludes time waiting for that output. With compatible chat providers, send `"stream": true` and `"stream_options": {"include_usage": true}` to supply the token count. Rows without a usable sample show a dash. Allat forwards chunks as they arrive. The upstream model and hardware determine token generation speed. [OpenAI streaming usage](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events/)
 
+Admins can use **Probe model speed** in a model row to send a short streaming prompt. To probe automatically, set `AUTO_SPEED_PROBES=1`. Provider syncs and the daily Vercel job each probe up to five eligible models, with the oldest attempts first. Set `CRON_SECRET` to a random secret in Vercel for the daily job. The provider can bill these probe requests. Models that do not support the probe or omit stream usage will show no new reading.
+
+### Provider keys
+
+Paste up to ten API keys for a provider, one per line. Allat encrypts the pool, selects a key for each upstream request, and tries another key on a credential rejection (HTTP 401). Keep keys with equivalent model access in the same pool. Use **Edit provider** to append new keys or replace the pool.
+
+### Model access and crypto top-ups
+
+In **Models → Edit model metadata**, choose **Free** to allow calls with zero credits or **Paid per request** to require and charge the credit price you enter. Bulk edits can set this too. Existing unpriced models continue routing at zero credit cost until you configure them. Published input/output prices are upstream metadata, and the **Access** column displays the fixed Allat charge. All requests require an Allat API key.
+
+Allat reserves the charge before contacting the upstream, releases it if the upstream returns an error before the response starts, and applies the charge once the upstream accepts the request. A stream that stops after it starts can still use credits.
+
+1. Set `LAVE_PAY_API_KEY` to the Lave Pay merchant key. Set `LAVE_PAY_WEBHOOK_SECRET` to the merchant's webhook signing secret. Add both to Vercel Production, then redeploy. [Lave Pay merchant API](https://laveshka.io/docs/lave-pay)
+2. In Lave Pay, set the webhook URL to `https://YOUR-ALLAT-DOMAIN/api/lave-pay/webhook` and run the merchant's webhook test.
+3. In Allat, open **Balance → Top up with crypto**. Enter the credit amount and select a coin and network. Lave Pay quotes the exact transfer amount. Allat credits the invoice's USD face value at one credit per US dollar after confirmation. Use **Check payment** for a status refresh.
+
+Top-ups support USDT on TRON, BNB Smart Chain, Ethereum, TON and Solana, plus GRAM on TON, TRX, SOL, BNB, ETH and LTC on their supported networks. Lave Pay uses `GRAM` for the native asset and accepts `TON` as a network alias. Follow the exact amount and network on the invoice. Litecoin payments use standard on-chain transfers. Existing USDT/TRON invoices continue using their original terms. [Lave Pay payment methods](https://laveshka.io/docs/lave-pay#seamless)
+
+Paid or refunded notifications are authenticated and processed once. A merchant refund reverses the original Allat credits and can leave a negative balance if they were used. Keep merchant credentials in the server environment.
+
 ### Connect a self-hosted runner
 
 Run an OpenAI-compatible server such as Ollama or vLLM on your own machine or GPU host. In Allat, go to **Providers → Connect runner** and enter its `/v1` base URL and bearer key. Allat imports the models the runner serves. [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility), [vLLM server](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/)
@@ -52,7 +72,7 @@ Vercel serves the website and runs the gateway, including the dashboard API unde
 ### 1. Create the database
 
 1. Open **SQL Editor** in Neon and select the branch and database you want Allat to use.
-2. Paste and run the entire [schema.sql](schema.sql). For an existing Allat database, rerun the same file before deploying this update. It adds the alias and speed tables without moving existing accounts or models. Local SQLite creates the new tables on startup.
+2. Paste and run the entire [schema.sql](schema.sql). For an existing Allat database, rerun the same file before deploying this update. It adds the wallet, payment, and probe tables while preserving existing records. Local SQLite creates the new tables on startup.
 3. In Neon, click **Connect**, enable **Connection pooling**, and copy the connection string for the same branch and database. [Neon connection pooling](https://neon.com/docs/connect/connection-pooling)
 
 ### 2. Set production environment variables

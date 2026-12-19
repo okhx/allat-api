@@ -1,15 +1,18 @@
 import { createServer } from 'node:http'
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 import { createReadStream, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import { resolve, extname, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Readable } from 'node:stream'
+import { Readable, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { waitUntil } from '@vercel/functions'
 import { detectModelCompany, fields, normalizeModel } from './catalog.js'
 import { openDatabase } from './database.js'
 import { StreamSpeed } from './stream-speed.js'
+import { HttpError } from './http-error.js'
+import { captureFunds, creditUnits, holdFunds } from './wallet.js'
+import { laveWebhook, topup, walletPage } from './lave-pay.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const publicDir = resolve(root, 'public')
@@ -55,13 +58,6 @@ const derive = promisify(scrypt)
 const limitBuckets = new Map()
 const bootstrapToken = process.env.ADMIN_SETUP_TOKEN || (databaseUrl ? null : token('setup_', 24))
 if (bootstrapToken && bootstrapToken.length < 16) throw new Error('ADMIN_SETUP_TOKEN must contain at least 16 characters')
-
-class HttpError extends Error {
-  constructor(status, message) {
-    super(message)
-    this.status = status
-  }
-}
 
 function encrypt(value) {
   const iv = randomBytes(12)
@@ -109,7 +105,7 @@ function json(res, status, data) {
   res.end(JSON.stringify(data))
 }
 
-async function parseJson(stream, maximum, status = 413) {
+async function readBytes(stream, maximum, status = 413) {
   const chunks = []
   let size = 0
   // Keep the incoming HTTP connection writable when rejecting an oversized request.
@@ -123,8 +119,13 @@ async function parseJson(stream, maximum, status = 413) {
     }
     chunks.push(chunk)
   }
+  return Buffer.concat(chunks)
+}
+
+async function parseJson(stream, maximum, status = 413) {
+  const bytes = await readBytes(stream, maximum, status)
   let body
-  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch {
+  try { body = JSON.parse(bytes.toString('utf8')) } catch {
     throw new HttpError(status === 413 ? 400 : 502, status === 413 ? 'Expected a JSON object.' : 'Provider returned invalid JSON.')
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -192,18 +193,39 @@ function providerUrl(value) {
   return url.href.replace(/\/+$/, '')
 }
 
-function providerAuth(provider) {
-  const key = decrypt(provider.secret)
-  return key ? { Authorization: 'Bearer ' + key } : {}
+function providerKeys(secret) {
+  return secret.startsWith('pool:') ? JSON.parse(decrypt(secret.slice(5))) : [decrypt(secret)].filter(Boolean)
+}
+
+function encryptProviderKeys(value, current = []) {
+  const added = typeof value === 'string' ? value.split(/\r?\n/).map(key => key.trim()).filter(Boolean) : []
+  const keys = [...new Set([...current, ...added])]
+  if (keys.length > 10 || keys.some(key => !/^[!-~]{1,4096}$/.test(key))) {
+    throw new HttpError(400, 'Use up to 10 API keys, one per line, with no spaces.')
+  }
+  return 'pool:' + encrypt(JSON.stringify(keys))
+}
+
+async function providerFetch(provider, path, options) {
+  const keys = providerKeys(provider.secret)
+  const start = keys.length > 1 ? randomInt(keys.length) : 0
+  for (let offset = 0; offset < Math.max(1, keys.length); offset++) {
+    const key = keys[(start + offset) % keys.length]
+    const response = await fetch(provider.url + path, {
+      ...options, redirect: 'error',
+      headers: { ...options.headers, ...(key ? { Authorization: 'Bearer ' + key } : {}) }
+    })
+    if (response.status !== 401 || offset + 1 >= keys.length) return response
+    await response.body?.cancel()
+  }
 }
 
 async function discover(provider) {
   let response
   try {
-    response = await fetch(provider.url + '/models', {
-      headers: { ...providerAuth(provider), Accept: 'application/json' },
-      signal: AbortSignal.timeout(20_000),
-      redirect: 'error'
+    response = await providerFetch(provider, '/models', {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(20_000)
     })
   } catch { throw new HttpError(502, 'Could not reach the provider’s model endpoint.') }
   if (!response.ok) {
@@ -272,6 +294,7 @@ async function liveModels({ admin = false, publicCatalog = false, id } = {}) {
     const overrides = JSON.parse(row.overrides)
     return {
       id: row.public_id || row.id, ...upstream, ...overrides, tps: row.tokens_per_second, tpsSamples: row.samples,
+      ...(overrides.access === 'free' ? { inputPrice: 0, outputPrice: 0 } : {}),
       ...(!publicCatalog ? { provider: row.provider } : {}),
       ...(admin ? { key: row.id, alias: row.public_id, providerModelId: row.upstream_id, upstream, overrides } : {})
     }
@@ -292,6 +315,48 @@ function recordSpeed(id, tps) {
     ON CONFLICT (model_id) DO UPDATE SET
       tokens_per_second = model_speed.tokens_per_second * 0.75 + excluded.tokens_per_second * 0.25,
       samples = model_speed.samples + 1`, tps, id)
+}
+
+async function probeModel(id, interval) {
+  const model = await db.get(`SELECT models.id, upstream_id, url, secret FROM models JOIN providers ON provider_id = providers.id
+    WHERE models.id = ? AND active = 1`, id)
+  if (!model) return null
+  const now = Date.now()
+  if (!await db.run(`INSERT INTO model_probes VALUES (?, ?) ON CONFLICT (model_id) DO UPDATE SET attempted = excluded.attempted
+    WHERE model_probes.attempted <= ?`, id, now, now - interval)) return null
+  try {
+    const signal = AbortSignal.timeout(15_000)
+    const ping = tokenField => providerFetch(model, '/chat/completions', {
+      method: 'POST', signal,
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ model: model.upstream_id, stream: true, [tokenField]: 48,
+        stream_options: { include_usage: true }, messages: [{ role: 'user', content: 'Count from one to twenty in words, separated by commas.' }] })
+    })
+    let response = await ping('max_tokens')
+    if (response.status === 400) {
+      await response.body?.cancel()
+      response = await ping('max_completion_tokens')
+    }
+    if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+      await response.body?.cancel()
+      return null
+    }
+    const speed = new StreamSpeed()
+    await pipeline(Readable.fromWeb(response.body), speed, new Writable({ write(_chunk, _encoding, done) { done() } }))
+    if (speed.tokensPerSecond != null) await recordSpeed(id, speed.tokensPerSecond)
+    return speed.tokensPerSecond
+  } catch {
+    return null
+  }
+}
+
+const autoProbes = process.env.AUTO_SPEED_PROBES === '1'
+async function probeCatalog(providerId) {
+  if (!autoProbes) return
+  const rows = await db.all(`SELECT models.id FROM models LEFT JOIN model_probes ON model_id = models.id
+    WHERE active = 1 AND (attempted IS NULL OR attempted <= ?)${providerId ? ' AND provider_id = ?' : ''}
+    ORDER BY COALESCE(attempted, 0), models.id LIMIT 5`, Date.now() - day, ...(providerId ? [providerId] : []))
+  await Promise.all(rows.map(row => probeModel(row.id, day)))
 }
 
 async function gateway(req, res, path) {
@@ -320,26 +385,38 @@ async function gateway(req, res, path) {
   if (req.method !== 'POST' || !inferencePaths.has(path)) throw new HttpError(404, 'API endpoint not found.')
   const body = await parseJson(req, 16 * 1024 * 1024)
   if (typeof body.model !== 'string' || body.model.includes('\0')) throw new HttpError(400, 'Specify a model ID from GET /v1/models.')
-  const model = await db.get(`SELECT models.id, upstream_id, url, secret FROM models JOIN providers ON provider_id = providers.id
+  const model = await db.get(`SELECT models.id, upstream_id, url, secret, overrides FROM models JOIN providers ON provider_id = providers.id
     WHERE models.id = ${resolveModelId} AND active = 1`, body.model, body.model)
   if (!model) throw new HttpError(404, 'Model is not available.')
   if (res.destroyed) return
   const abort = new AbortController()
   res.once('close', () => abort.abort())
+  const access = JSON.parse(model.overrides)
+  const hold = access.access === 'paid' ? await holdFunds(db, key.user_id, access.requestPrice) : null
   let upstream
+  let captured = false
   try {
-    upstream = await fetch(model.url + path, {
-      method: 'POST', redirect: 'error',
-      headers: { ...providerAuth(model), 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    upstream = await providerFetch(model, path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ ...body, model: model.upstream_id }),
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(vercel ? 285_000 : 300_000)])
     })
-  } catch { throw new HttpError(502, 'The upstream provider did not respond.') }
-  if (!upstream.ok) {
-    await upstream.body?.cancel()
-    const status = upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status
-    const message = status === 429 ? 'The upstream provider is rate limited.' : `The upstream provider returned HTTP ${upstream.status}.`
-    throw new HttpError(status, message)
+    if (!upstream.ok) {
+      const status = upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status
+      const message = status === 429 ? 'The upstream provider is rate limited.' : `The upstream provider returned HTTP ${upstream.status}.`
+      throw new HttpError(status, message)
+    }
+    if (abort.signal.aborted) throw new HttpError(499, 'The request was cancelled.')
+    if (hold) {
+      await captureFunds(db, key.user_id, hold, 'Model request: ' + body.model)
+      captured = true
+    }
+  } catch (error) {
+    if (upstream?.body) await upstream.body.cancel().catch(() => {})
+    throw error instanceof HttpError ? error : new HttpError(502, 'The upstream request could not be completed.')
+  } finally {
+    if (hold && !captured) await db.run('DELETE FROM wallet_holds WHERE id = ?', hold)
   }
   const streaming = upstream.headers.get('content-type')?.includes('text/event-stream')
   res.writeHead(upstream.status, {
@@ -378,6 +455,15 @@ function parseOverrides(body) {
     }
     overrides[field] = number
   }
+  if (Object.hasOwn(body, 'access') && body.access !== '') {
+    if (!['unpriced', 'free', 'paid'].includes(body.access)) throw new HttpError(400, 'Choose a model access option.')
+    overrides.access = body.access
+    const price = body.access === 'paid' ? creditUnits(body.requestPrice) : null
+    if (body.access === 'paid' && (!price || price > 1_000_000_000)) {
+      throw new HttpError(400, 'Enter a price from 0.000001 to 1000 credits per request.')
+    }
+    overrides.requestPrice = price
+  }
   return overrides
 }
 
@@ -394,6 +480,15 @@ async function updateModel(id, body) {
     }
   }
   await db.transaction('catalog', async connection => {
+    const current = await connection.get('SELECT overrides FROM models WHERE id = ? AND active = 1', id)
+    if (!current) throw new HttpError(404, 'Model not found.')
+    if (!Object.hasOwn(overrides, 'access')) {
+      const saved = JSON.parse(current.overrides)
+      if (saved.access) {
+        overrides.access = saved.access
+        overrides.requestPrice = saved.requestPrice
+      }
+    }
     if (!await connection.run('UPDATE models SET overrides = ? WHERE id = ? AND active = 1', JSON.stringify(overrides), id)) {
       throw new HttpError(404, 'Model not found.')
     }
@@ -435,6 +530,16 @@ async function bulkUpdateModels(body) {
 
 async function dashboard(req, res, path) {
   const method = req.method
+  if (method === 'POST' && path === '/lave-pay/webhook') {
+    await laveWebhook(db, req.headers, await readBytes(req, 64 * 1024))
+    return json(res, 200, { ok: true })
+  }
+  if (method === 'GET' && path === '/speed-probes') {
+    const configured = process.env.CRON_SECRET
+    if (!configured || !same(req.headers.authorization || '', 'Bearer ' + configured)) throw new HttpError(401, 'Invalid scheduler credential.')
+    await probeCatalog()
+    return json(res, 200, { ok: true })
+  }
   if (method === 'GET' && path === '/catalog') return json(res, 200, { models: await liveModels({ publicCatalog: true }) })
   if (method !== 'GET') {
     const expected = publicOrigin || (req.headers.host ? 'http://' + req.headers.host : '')
@@ -489,6 +594,18 @@ async function dashboard(req, res, path) {
     return json(res, 200, {})
   }
   if (!user) throw new HttpError(401, 'Sign in to access the workspace.')
+  if (path === '/wallet' && method === 'GET') return json(res, 200, await walletPage(db, user.id))
+  if (path === '/topups' && method === 'POST') {
+    await limit('topup:' + user.id, 8)
+    const body = await parseJson(req, 8192)
+    if (typeof body.amount !== 'string') throw new HttpError(400, 'Enter a top-up amount.')
+    return json(res, 201, { topup: await topup(db, user.id, body.id, body.amount, body.method) })
+  }
+  const checkTopup = path.match(/^\/topups\/([a-f0-9-]{36})\/check$/)
+  if (checkTopup && method === 'POST') {
+    await limit('topup-status:' + user.id, 25)
+    return json(res, 200, { topup: await topup(db, user.id, checkTopup[1]) })
+  }
   if (method === 'GET' && path === '/models') return json(res, 200, { models: await liveModels({ admin: user.role === 'admin' }) })
 
   if (path === '/keys' && method === 'GET') {
@@ -535,23 +652,26 @@ async function dashboard(req, res, path) {
   }
 
   if (path === '/providers' && method === 'GET') {
-    const providers = await db.all(`SELECT providers.id, providers.name, url, synced, count(models.id) AS model_count
+    const rows = await db.all(`SELECT providers.id, providers.name, url, synced, secret, count(models.id) AS model_count
       FROM providers LEFT JOIN models ON provider_id = providers.id AND active = 1 GROUP BY providers.id ORDER BY providers.name`)
+    const providers = rows.map(({ secret, ...row }) => ({ ...row, key_count: providerKeys(secret).length }))
     return json(res, 200, { providers })
   }
   if (path === '/providers' && method === 'POST') {
-    const body = await parseJson(req, 8192)
+    const body = await parseJson(req, 64 * 1024)
     const url = providerUrl(body.url)
     const provider = {
       id: randomUUID(), name: inputText(body.name, 'Provider name', 64),
-      url, secret: encrypt(inputText(body.key, 'API key', 4096, !localRunner(new URL(url))))
+      url, secret: encryptProviderKeys(body.keys ?? body.key)
     }
+    if (!localRunner(new URL(url)) && !providerKeys(provider.secret).length) throw new HttpError(400, 'Enter an upstream API key.')
     const models = await discover(provider)
     const result = await db.transaction('catalog', async connection => {
       if (await connection.get('SELECT 1 FROM providers WHERE lower(name) = lower(?)', provider.name)) throw new HttpError(409, 'A provider with this name already exists.')
       await connection.run('INSERT INTO providers VALUES (?, ?, ?, ?, ?)', provider.id, provider.name, provider.url, provider.secret, 0)
       return saveModels(connection, provider, models)
     })
+    if (autoProbes) background(probeCatalog(provider.id))
     return json(res, 201, result)
   }
   const providerMatch = path.match(/^\/providers\/([\w-]+)(\/sync)?$/)
@@ -566,14 +686,17 @@ async function dashboard(req, res, path) {
     if ((method === 'POST' && sync) || (method === 'PATCH' && !sync)) {
       let updated = provider
       if (method === 'PATCH') {
-        const body = await parseJson(req, 8192)
+        const body = await parseJson(req, 64 * 1024)
         updated = { ...provider, url: providerUrl(body.url) }
-        const key = inputText(body.key, 'API key', 4096, false)
         const changedOrigin = new URL(updated.url).origin !== new URL(provider.url).origin
-        if (!key && !localRunner(new URL(updated.url)) && (changedOrigin || !decrypt(provider.secret))) {
+        const added = body.keys ?? body.key
+        if (changedOrigin || body.keyMode === 'replace' || (typeof added === 'string' && added.trim())) {
+          const existing = !changedOrigin && body.keyMode !== 'replace' && body.keys !== undefined ? providerKeys(provider.secret) : []
+          updated.secret = encryptProviderKeys(added, existing)
+        }
+        if (!localRunner(new URL(updated.url)) && !providerKeys(updated.secret).length) {
           throw new HttpError(400, 'Enter an API key when changing the provider host.')
         }
-        if (key || changedOrigin) updated.secret = encrypt(key)
       }
       const models = await discover(updated)
       const result = await db.transaction('catalog', async connection => {
@@ -584,12 +707,18 @@ async function dashboard(req, res, path) {
         if (method === 'PATCH') await connection.run('UPDATE providers SET url = ?, secret = ? WHERE id = ?', updated.url, updated.secret, id)
         return saveModels(connection, updated, models)
       })
+      if (autoProbes) background(probeCatalog(id))
       return json(res, 200, result)
     }
   }
 
   if (path === '/models' && method === 'PATCH') {
     return json(res, 200, { count: await bulkUpdateModels(await parseJson(req, 2 * 1024 * 1024)) })
+  }
+  if (path === '/probe' && method === 'POST') {
+    await limit('probe:' + user.id, 8)
+    const id = inputText((await parseJson(req, 8192)).id, 'Model ID', 320)
+    return json(res, 200, { tps: await probeModel(id, 60_000) })
   }
   if (path.startsWith('/models/') && method === 'PATCH') {
     let id

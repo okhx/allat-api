@@ -82,4 +82,45 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 
 CREATE INDEX IF NOT EXISTS rate_limits_expiration ON rate_limits (expires);
 
+
+CREATE TABLE IF NOT EXISTS wallet_entries (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  amount BIGINT NOT NULL,
+  label TEXT NOT NULL,
+  created BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS wallet_entries_by_user ON wallet_entries (user_id, created);
+
+CREATE TABLE IF NOT EXISTS wallet_holds (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  expires BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS wallet_holds_by_user ON wallet_holds (user_id, expires);
+
+CREATE TABLE IF NOT EXISTS topups (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  provider_id TEXT UNIQUE,
+  status TEXT NOT NULL DEFAULT 'creating',
+  payment TEXT NOT NULL DEFAULT '{}',
+  created BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS topups_by_user ON topups (user_id, created);
+
+CREATE TABLE IF NOT EXISTS payment_events (
+  id TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS model_probes (
+  model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
+  attempted BIGINT NOT NULL
+);
+
 COMMIT;

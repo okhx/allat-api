@@ -1,6 +1,7 @@
 const icons = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   key: '<circle cx="8" cy="15" r="5"/><path d="m11.5 11.5 8-8L22 6l-2 2-2-2m0 2-2 2"/>',
+  wallet: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M21 9h-5a3 3 0 0 0 0 6h5m-5-3h.01"/>',
   book: '<path d="M12 7c-3-3-6-3-9-2v14c3-1 6-1 9 2 3-3 6-3 9-2V5c-3-1-6-1-9 2Zm0 0v14"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 17.5h.01M11 7.5h6m-6 10h6"/>',
   invite: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/>',
@@ -50,10 +51,10 @@ const columns = [
 ]
 const pages = {
   models: ['Models', 'grid'], keys: ['API keys', 'key'], docs: ['API documentation', 'book'],
-  providers: ['Providers', 'server'], invites: ['Invitations', 'invite']
+  wallet: ['Balance', 'wallet'], providers: ['Providers', 'server'], invites: ['Invitations', 'invite']
 }
 const state = {
-  user: null, setupRequired: false, sessionKnown: false, models: [], keys: [], providers: [], invites: [],
+  user: null, setupRequired: false, sessionKnown: false, models: [], keys: [], providers: [], invites: [], wallet: null,
   company: '', search: '', sort: '', direction: 1, error: '', pending: false, bootError: '', selected: new Set()
 }
 let loadVersion = 0
@@ -91,7 +92,7 @@ function sidebar() {
   return `<aside class="sidebar">
     <nav class="navigation" aria-label="Workspace">
       <p class="nav-section">Workspace</p>
-      ${nav('models')}${nav('keys')}${nav('docs')}
+      ${nav('models')}${nav('keys')}${state.user ? nav('wallet') : ''}${nav('docs')}
       ${state.user?.role === 'admin' ? '<p class="nav-section">Manage</p>' + nav('providers') + nav('invites') : ''}
     </nav>
     <div class="sidebar-foot">
@@ -128,6 +129,7 @@ function brand(company) {
 const numberFormat = new Intl.NumberFormat('en-US')
 const priceFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })
 const speedFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
+const credits = value => priceFormat.format(value / 1_000_000)
 function displayMetric(value, price) {
   if (value == null) return '<span class="subtle" title="Unavailable">—</span>'
   if (price) return '<span class="price">$' + (value > 0 && value < 0.000001 ? value.toPrecision(2) : priceFormat.format(value)) + '</span>'
@@ -154,7 +156,7 @@ function filteredModels() {
 function modelRows() {
   const list = filteredModels()
   const admin = state.user?.role === 'admin'
-  const span = admin ? 10 : 9
+  const span = admin ? 11 : 10
   if (state.bootError || state.error || state.pending || !state.sessionKnown) return `<tr><td class="empty" colspan="${span}">${e(state.bootError || state.error || 'Loading models…')}</td></tr>`
   if (!list.length) {
     const hasModels = state.models.length
@@ -167,12 +169,15 @@ function modelRows() {
     ${admin ? `<td class="selection-cell"><input type="checkbox" data-select-model="${e(model.key)}" aria-label="Select ${e(model.name)}" ${state.selected.has(model.key) ? 'checked' : ''}></td>` : ''}
     <td><div class="model-cell">${brand(model.company)}<div><div class="model-title">${e(model.name)}</div><div class="model-id" title="${e(model.id)}">${e(model.id)}</div></div></div></td>
     <td class="company"><span class="company-label">${logoImg(model.company, true)}${e(model.company)}</span></td>
+    <td>${model.access === 'free' ? '<span class="pill live">Free</span>' : model.access === 'paid' ?
+      `<span class="pill" title="Credits per request">${credits(model.requestPrice)} / request</span>` : '<span class="subtle">—</span>'}</td>
     ${columns.map(([field], index) => `<td class="metric">${displayMetric(model[field], index < 2)}</td>`).join('')}
     <td class="metric" title="${model.tpsSamples ? 'Measured across ' + numberFormat.format(model.tpsSamples) + ' streams with usage data' : 'Waiting for a stream with usage data'}">
       ${model.tps == null ? '<span class="subtle">—</span>' : '<span class="measured-speed">' + speedFormat.format(model.tps) + '</span>'}
     </td>
     <td><div class="row-actions">
       ${iconButton('Copy model ID', 'copy', 'copy', `data-value="${e(model.id)}"`)}
+      ${admin ? iconButton('Probe model speed', 'probe-model', 'refresh', `data-id="${e(model.key)}"`) : ''}
       ${admin ? iconButton('Edit model metadata', 'edit-model', 'edit', `data-id="${e(model.key)}"`) : ''}
     </div></td>
   </tr>`).join('')
@@ -220,7 +225,7 @@ function modelPage() {
       <div class="scroll-table">
         <table class="catalog-table" aria-label="AI models"><thead><tr>
           ${admin ? '<th class="selection-cell" scope="col"><input type="checkbox" id="select-visible" aria-label="Select all filtered models"></th>' : ''}
-          ${sortHeader('name', 'Model')}${sortHeader('company', 'Company')}
+          ${sortHeader('name', 'Model')}${sortHeader('company', 'Company')}<th scope="col">Access</th>
           ${columns.map(column => sortHeader(...column)).join('')}${sortHeader('tps', 'TPS', 'Measured output tokens per second')}<th scope="col" aria-label="Actions"></th>
         </tr></thead><tbody id="model-rows">${modelRows()}</tbody></table>
       </div>
@@ -268,11 +273,33 @@ function keysPage() {
     '<section class="panel empty"><h3>No API keys yet</h3><p>Create a key to call the gateway from your code.</p></section>'))
 }
 
+function walletView() {
+  if (!state.user) return signedOut('Balance', 'Top up your account to use paid models.')
+  if (state.error || state.pending || !state.wallet) {
+    return heading('Balance', 'Top up your account to use paid models.') + errorOrLoading()
+  }
+  const { balance, paymentsEnabled, topups, ledger } = state.wallet
+  const invoices = topups.map(invoice => `<tr>
+    <td>${date(invoice.created)}</td><td class="mono">${credits(invoice.amount)}</td>
+    <td>${e(invoice.asset)} <span class="subtle">· ${e(invoice.network)}</span></td>
+    <td><span class="pill${invoice.status === 'paid' ? ' live' : ''}">${e(invoice.payment?.status === 'confirming' ? 'Confirming' : invoice.status)}</span></td>
+    <td>${['active', 'creating'].includes(invoice.status) ? button('View top-up', 'view-topup', { attrs: `data-id="${e(invoice.id)}"` }) : ''}</td>
+  </tr>`).join('')
+  const entries = ledger.map(entry => `<tr><td>${date(entry.created)}</td><td>${e(entry.label)}</td>
+    <td class="mono">${entry.amount > 0 ? '+' : ''}${credits(entry.amount)}</td></tr>`).join('')
+  return heading('Balance', 'Use credits for paid model requests.',
+    paymentsEnabled ? button('Top up with crypto', 'create-topup', { type: 'primary', glyph: 'plus' }) : '') +
+    `<section class="panel balance-panel"><p>Available balance</p><h2>${credits(balance)} <span>credits</span></h2>
+    ${paymentsEnabled ? '<p>Top-ups are priced in USD. Each US dollar adds one Allat credit.</p>' : '<p>Crypto top-ups are unavailable.</p>'}</section>
+    <section class="section wallet-section"><h2>Top-ups</h2>${invoices ? table('Top-ups', ['Created', 'Credits', 'Payment method', 'Status', 'Action'], invoices) : '<p class="subtle">No top-ups yet.</p>'}</section>
+    ${entries ? `<section class="section wallet-section"><h2>Activity</h2>${table('Activity', ['Date', 'Description', 'Credits'], entries)}</section>` : ''}`
+}
+
 function providerPage() {
   if (state.user?.role !== 'admin') return signedOut('Providers', 'Manage upstream provider connections as an administrator.')
   const rows = state.providers.map(provider => `<tr>
     <td><strong>${e(provider.name)}</strong></td><td class="mono">${e(provider.url)}</td>
-    <td>${provider.model_count}</td><td>${date(provider.synced)}</td>
+    <td>${provider.model_count}</td><td>${provider.key_count}</td><td>${date(provider.synced)}</td>
     <td><div class="row-actions">
       ${iconButton('Sync models', 'sync-provider', 'refresh', `data-id="${provider.id}"`)}
       ${iconButton('Edit provider', 'edit-provider', 'edit', `data-id="${provider.id}"`)}
@@ -281,7 +308,7 @@ function providerPage() {
   </tr>`).join('')
   return heading('Providers', 'Connect upstream APIs and sync their model catalogs.',
     `<div class="actions provider-actions">${button('Connect runner', 'connect-runner', { glyph: 'server' })}${button('Add provider', 'add-provider', { type: 'primary', glyph: 'plus' })}</div>`) + (errorOrLoading() || (rows ?
-    table('Providers', ['Provider', 'Base URL', 'Models', 'Last sync', 'Actions'], rows) :
+    table('Providers', ['Provider', 'Base URL', 'Models', 'Keys', 'Last sync', 'Actions'], rows) :
     '<section class="panel empty"><h3>No providers connected</h3><p>Add an OpenAI-compatible base URL and API key to import its models.</p></section>'))
 }
 
@@ -325,10 +352,11 @@ function docsPage() {
       <dt>POST /v1/embeddings</dt><dd>Generate embeddings.</dd>
       <dt>POST /v1/completions</dt><dd>Create a text completion.</dd>
     </dl><p>Inference endpoint and streaming support depend on the upstream model and provider.</p></section>
-    <section class="panel"><h2>Streaming speed</h2><p>Allat measures output tokens per second from completed streams that report usage. For compatible chat providers, send <code>stream: true</code> and <code>stream_options: { "include_usage": true }</code>.</p></section>`
+    <section class="panel"><h2>Streaming speed</h2><p>Allat measures output tokens per second from short probes and completed streams that report usage. For compatible chat providers, send <code>stream: true</code> and <code>stream_options: { "include_usage": true }</code>.</p></section>
+    <section class="panel"><h2>Balance and access</h2><p>Free models require an Allat API key and use zero credits. Paid models charge the per-request rate shown in the catalog. Use the Balance page to top up with crypto.</p></section>`
 }
 
-const views = { models: modelPage, keys: keysPage, docs: docsPage, providers: providerPage, invites: invitesPage }
+const views = { models: modelPage, keys: keysPage, docs: docsPage, wallet: walletView, providers: providerPage, invites: invitesPage }
 
 let orbitObserver
 let renderedPage
@@ -351,14 +379,15 @@ async function load() {
   const version = ++loadVersion
   const current = page()
   state.error = ''
-  const permitted = current === 'models' || (state.user && (current === 'keys' || (state.user.role === 'admin' && ['providers', 'invites'].includes(current))))
-  state.pending = Boolean(permitted && (current !== renderedPage || !state[current].length))
+  const permitted = current === 'models' || (state.user && (['keys', 'wallet'].includes(current) || (state.user.role === 'admin' && ['providers', 'invites'].includes(current))))
+  const hasData = current === 'wallet' ? Boolean(state.wallet) : Boolean(state[current]?.length)
+  state.pending = Boolean(permitted && (current !== renderedPage || !hasData))
   render()
   if (!permitted) return
   try {
     const result = await api(current === 'models' && !state.user ? 'catalog' : current)
     if (version !== loadVersion) return
-    state[current] = result[current]
+    state[current] = current === 'wallet' ? result : result[current]
     if (current === 'models') {
       if (!state.models.some(model => model.company === state.company)) state.company = ''
       const keys = new Set(state.models.map(model => model.key))
@@ -418,7 +447,9 @@ function providerDialog(provider, runner = false) {
   const placeholder = runner ? 'https://runner.example.com/v1' : 'https://openrouter.ai/api/v1'
   const fields = (provider ? '' : formField('Provider name', 'name', `required maxlength="64" placeholder="${runner ? 'Ollama or vLLM' : 'OpenRouter'}"`)) +
     formField('API base URL', 'url', `required type="url" maxlength="512" placeholder="${placeholder}" value="${e(provider?.url || '')}"`) +
-    formField(provider ? 'New API key (optional)' : 'Upstream API key', 'key', `${provider || runner ? '' : 'required'} type="password" maxlength="4096" autocomplete="new-password"`)
+    `<label>Upstream API keys<textarea name="keys" ${provider || runner ? '' : 'required'} rows="3" maxlength="42000"
+      autocomplete="off" spellcheck="false" placeholder="One key per line"></textarea></label>` +
+    (provider ? '<label>Key update<select name="keyMode"><option value="append">Keep existing and append</option><option value="replace">Replace all keys</option></select></label>' : '')
   openDialog(provider ? 'Edit provider' : runner ? 'Connect a self-hosted runner' : 'Add a provider',
     runner ? 'Connect an Ollama or vLLM server you run. Enter the HTTPS /v1 URL and its API key. A local Allat server can also use a loopback runner when enabled.' :
       'Enter an OpenAI-compatible base URL. Allat fetches its /models endpoint when you save.',
@@ -433,11 +464,20 @@ function metricFields(model) {
   }).join('')
 }
 
+function accessFields(model, bulk = false) {
+  const mode = model?.access || (bulk ? '' : 'unpriced')
+  const choices = [...(bulk ? [['', 'Keep current access']] : []), ['unpriced', 'Unpriced'], ['free', 'Free'], ['paid', 'Paid per request']]
+  return `<div class="metric-fields"><label>Model access<select name="access">
+    ${choices.map(([value, label]) => `<option value="${value}"${mode === value ? ' selected' : ''}>${label}</option>`).join('')}
+    </select></label>${formField('Credits per paid request', 'requestPrice', `inputmode="decimal" maxlength="13" placeholder="0.0025"
+      value="${e(model?.requestPrice ? (model.requestPrice / 1_000_000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') : '')}"`)}</div>`
+}
+
 function modelDialog(model) {
   if (!model) return
   const fields = formField('Public model ID', 'publicId', `maxlength="320" spellcheck="false" value="${e(model.alias ?? '')}" placeholder="${e(model.key)}"`) +
     formField('Display name', 'name', `maxlength="160" value="${e(model.overrides?.name ?? '')}" placeholder="${e(model.upstream?.name ?? '')}"`) +
-    `<div class="metric-fields">${metricFields(model)}</div>`
+    accessFields(model) + `<div class="metric-fields">${metricFields(model)}</div>`
   openDialog('Edit model metadata',
     `Provider model ID <code>${e(model.providerModelId)}</code>. Leave a field blank to use its default. Token limits accept values like <code>128K</code> or <code>1M</code>.`,
     formMarkup('edit-model', fields + `<input type="hidden" name="id" value="${e(model.key)}">`, 'Save values'))
@@ -446,7 +486,26 @@ function modelDialog(model) {
 function bulkModelDialog() {
   openDialog(`Edit ${numberFormat.format(state.selected.size)} selected models`,
     'Fill in the values you want to change. Leave other fields blank. Token limits accept values like 128K and 1M.',
-    formMarkup('edit-selected', `<div class="metric-fields">${metricFields()}</div>`, 'Apply to selected'))
+    formMarkup('edit-selected', accessFields(null, true) + `<div class="metric-fields">${metricFields()}</div>`, 'Apply to selected'))
+}
+
+function paymentDialog(order) {
+  const payment = order.payment
+  const title = e(order.asset) + ' top-up'
+  if (!payment?.address) {
+    openDialog(title, `Top-up status: ${e(order.status)}.`,
+      `<div class="dialog-footer">${button('Done', 'close', { type: 'primary' })}</div>`)
+    return
+  }
+  const code = (label, value) => `<p class="payment-label">${label}</p><div class="code-line"><code>${e(value)}</code>
+    ${iconButton('Copy ' + label.toLowerCase(), 'copy', 'copy', `data-value="${e(value)}"`)}</div>`
+  openDialog(title,
+    `Send exactly the displayed ${e(payment.asset)} amount on ${e(payment.network)}. Allat adds ${credits(order.amount)} credits after confirmation.` +
+    (payment.asset === 'LTC' ? ' Use a standard Litecoin transfer. Lave Pay does not accept MWEB transfers.' : ''),
+    code('Exact amount', payment.amount) + code('Recipient address', payment.address) +
+    `<p class="dialog-body">${payment.status === 'confirming' ? 'Transfer detected. Awaiting network confirmations.' :
+      'Invoice expires ' + e(new Date(payment.expires).toLocaleString()) + '.'}</p>
+      <div class="dialog-footer">${button('Check payment', 'check-topup', { type: 'primary', attrs: `data-id="${e(order.id)}"` })}${button('Done', 'close')}</div>`)
 }
 
 function showSecret(secret, type) {
@@ -497,6 +556,17 @@ dialog.addEventListener('submit', async event => {
       showSecret(secret, resource)
       return await load()
     }
+    if (operation === 'create-topup') {
+      const attempt = body.amount + ':' + body.method
+      if (form.dataset.attempt && form.dataset.attempt !== attempt) {
+        body.id = crypto.randomUUID()
+        form.elements.id.value = body.id
+      }
+      form.dataset.attempt = attempt
+      const result = await api('topups', 'POST', body)
+      paymentDialog(result.topup)
+      return await load()
+    }
     if (Object.hasOwn(removalPaths, operation)) {
       await api(removalPaths[operation] + '/' + body.id, 'DELETE')
       flash(operation === 'remove-provider' ? 'Provider removed' : 'Access revoked')
@@ -533,7 +603,7 @@ document.addEventListener('click', async event => {
     if (action === 'close') dialog.close()
     if (action === 'logout') {
       await api('logout', 'POST')
-      Object.assign(state, { user: null, models: [], keys: [], providers: [], invites: [], company: '', search: '' })
+      Object.assign(state, { user: null, models: [], keys: [], providers: [], invites: [], wallet: null, company: '', search: '' })
       state.selected.clear()
       if (page() === 'models') await load()
       else location.hash = 'models'
@@ -579,6 +649,39 @@ document.addEventListener('click', async event => {
     if (action === 'connect-runner') providerDialog(null, true)
     if (action === 'edit-provider') providerDialog(state.providers.find(provider => provider.id === id))
     if (action === 'edit-model') modelDialog(state.models.find(model => model.key === id))
+    if (action === 'create-topup') {
+      const methods = state.wallet?.paymentMethods || []
+      const options = methods.map(method => `<option value="${e(method.id)}">${e(method.asset)} · ${e(method.network)}</option>`).join('')
+      openDialog('Top up with crypto', 'Choose 1 to 500 credits and a coin and network. Lave Pay quotes the exact crypto amount when it creates the invoice.',
+        formMarkup('create-topup', formField('Amount in credits (USD)', 'amount', 'required type="number" min="1" max="500" step="0.01" placeholder="10.00"') +
+          `<label>Coin and network<select name="method" required>${options}</select></label>` +
+          `<input type="hidden" name="id" value="${crypto.randomUUID()}">`, 'Create invoice'))
+    }
+    if (action === 'view-topup' || action === 'check-topup') {
+      const order = state.wallet?.topups.find(invoice => invoice.id === id)
+      if (action === 'view-topup' && order?.payment?.address) {
+        paymentDialog(order)
+      } else {
+        target.disabled = true
+        try {
+          const result = await api('topups/' + encodeURIComponent(id.slice(6)) + '/check', 'POST')
+          paymentDialog(result.topup)
+          await load()
+        } finally {
+          target.disabled = false
+        }
+      }
+    }
+    if (action === 'probe-model') {
+      target.disabled = true
+      try {
+        const { tps } = await api('probe', 'POST', { id })
+        flash(tps ? `Probe measured ${speedFormat.format(tps)} tokens per second` : 'No speed sample received. The stream may lack usage data.')
+        if (tps != null) await load()
+      } finally {
+        target.disabled = false
+      }
+    }
     if (action === 'edit-selected' && state.selected.size) bulkModelDialog()
     if (action === 'clear-selection') {
       state.selected.clear()

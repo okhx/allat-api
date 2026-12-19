@@ -109,6 +109,12 @@ tr:hover td{background:#fffbfd}
 .selection-cell input{width:15px;height:15px;margin:0;vertical-align:middle;accent-color:var(--berry);cursor:pointer}
 .bulk-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 10px;padding:7px 9px 7px 13px;border:1px solid #ebccdb;border-radius:9px;background:#faeaf1;color:#71354f;font-weight:700}
 .metric-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
+.balance-panel h2{font-size:34px;margin:3px 0 5px}
+.balance-panel h2 span{font-size:.6em;color:var(--muted)}
+.wallet-section h2{font-size:21px;margin-bottom:10px}
+.payment-label{margin-top:14px;font-weight:700}
+dialog select,dialog textarea{min-height:39px;border:1px solid #e3d6de;border-radius:7px;background:#fff;padding:7px 10px;color:var(--ink);width:100%;font:inherit}
+dialog textarea{resize:vertical}
 .dialog-body code{overflow-wrap:anywhere}
 .provider-actions{justify-content:flex-end;flex-wrap:wrap}
 .row-actions{display:flex;justify-content:flex-end;align-items:center;gap:2px}
